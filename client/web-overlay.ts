@@ -494,10 +494,30 @@ function findAnchorRangeInMessage(
   const normNeedle = anchor.selectedText.replace(/\s+/g, " ").trim();
   if (!normNeedle) return null;
   const normIdx = norm.indexOf(normNeedle);
-  if (normIdx < 0) return null;
-  const rawStart = toRaw[normIdx];
-  const lastNormIdx = normIdx + normNeedle.length - 1;
-  const rawEnd = (toRaw[lastNormIdx] ?? rawStart) + 1;
+  if (normIdx >= 0) {
+    const rawStart = toRaw[normIdx];
+    const lastNormIdx = normIdx + normNeedle.length - 1;
+    const rawEnd = (toRaw[lastNormIdx] ?? rawStart) + 1;
+    return buildRangeFromRawOffsets(segments, rawStart, rawEnd);
+  }
+
+  // Fallback for multi-line / cross-block selections (e.g. across <li>/<p>) where
+  // selection.toString() inserts newlines/spaces that DOM text-node concatenation omits.
+  let compact = "";
+  const compactToRaw: number[] = [];
+  for (let i = 0; i < fullText.length; i += 1) {
+    if (!/\s/.test(fullText[i])) {
+      compact += fullText[i];
+      compactToRaw.push(i);
+    }
+  }
+  const compactNeedle = anchor.selectedText.replace(/\s+/g, "");
+  if (!compactNeedle) return null;
+  const compactIdx = compact.indexOf(compactNeedle);
+  if (compactIdx < 0) return null;
+  const rawStart = compactToRaw[compactIdx];
+  const lastCompactIdx = compactIdx + compactNeedle.length - 1;
+  const rawEnd = (compactToRaw[lastCompactIdx] ?? rawStart) + 1;
   return buildRangeFromRawOffsets(segments, rawStart, rawEnd);
 }
 
@@ -700,7 +720,26 @@ export function installInlineCommentOverlay(
   let drawerMainAgentId: string | null = null;
   let focusedCardId: string | null = null;
   const openCards = new Map<string, OpenCardState>();
+  const rememberedOpenCardsByAgent = new Map<string, string[]>();
+  const fetchSeqByAgent = new Map<string, number>();
+  let lastVisibleAgentsKey = "";
   let emptyDrawerEl: DomElement | null = null;
+
+  const rememberOpenCard = (mainAgentId: string, commentId: string) => {
+    const prev = rememberedOpenCardsByAgent.get(mainAgentId) ?? [];
+    if (!prev.includes(commentId)) {
+      rememberedOpenCardsByAgent.set(mainAgentId, [...prev.slice(-5), commentId]);
+    }
+  };
+
+  const forgetOpenCard = (mainAgentId: string | null, commentId: string) => {
+    if (!mainAgentId) return;
+    const prev = rememberedOpenCardsByAgent.get(mainAgentId);
+    if (!prev) return;
+    const next = prev.filter((id) => id !== commentId);
+    if (next.length === 0) rememberedOpenCardsByAgent.delete(mainAgentId);
+    else rememberedOpenCardsByAgent.set(mainAgentId, next);
+  };
 
   const clearHoverTimer = () => {
     if (hoverHideTimer !== null) {
@@ -744,6 +783,7 @@ export function installInlineCommentOverlay(
   const closeCard = (commentId: string) => {
     const card = openCards.get(commentId);
     if (!card) return;
+    forgetOpenCard(drawerMainAgentId, commentId);
     stopCardPolling(card);
     card.el.remove();
     openCards.delete(commentId);
@@ -759,7 +799,14 @@ export function installInlineCommentOverlay(
     scheduleRelayout();
   };
 
-  const closeDrawer = () => {
+  const closeDrawer = (preserveRemembered = false) => {
+    if (drawerMainAgentId) {
+      if (preserveRemembered && openCards.size > 0) {
+        rememberedOpenCardsByAgent.set(drawerMainAgentId, [...openCards.keys()]);
+      } else if (!preserveRemembered) {
+        rememberedOpenCardsByAgent.delete(drawerMainAgentId);
+      }
+    }
     for (const card of openCards.values()) {
       stopCardPolling(card);
       card.el.remove();
@@ -816,11 +863,15 @@ export function installInlineCommentOverlay(
   const fetchForAgent = (agentId: string, force = false) => {
     if (disposed || !agentId) return;
     if (!force && inflightFetches.has(agentId)) return;
+    const seq = (fetchSeqByAgent.get(agentId) ?? 0) + 1;
+    fetchSeqByAgent.set(agentId, seq);
     inflightFetches.add(agentId);
     void bridge
       .loadComments(agentId)
       .then((list) => {
         if (disposed) return;
+        // Ignore stale responses overtaken by a newer fetch or local create/delete.
+        if ((fetchSeqByAgent.get(agentId) ?? 0) !== seq) return;
         commentsByAgent.set(agentId, list);
         scheduleRelayout();
         if (drawerMainAgentId === agentId && openCards.size > 0) {
@@ -838,7 +889,9 @@ export function installInlineCommentOverlay(
         // Retry on next trigger
       })
       .finally(() => {
-        inflightFetches.delete(agentId);
+        if ((fetchSeqByAgent.get(agentId) ?? 0) === seq) {
+          inflightFetches.delete(agentId);
+        }
       });
   };
 
@@ -1088,10 +1141,11 @@ export function installInlineCommentOverlay(
     emptyDrawerEl = null;
 
     if (drawerMainAgentId && drawerMainAgentId !== mainAgentId) {
-      closeDrawer();
+      closeDrawer(true);
     }
     drawerMainAgentId = mainAgentId;
     focusedCardId = commentId;
+    rememberOpenCard(mainAgentId, commentId);
 
     let card = openCards.get(commentId);
     if (!card) {
@@ -1695,20 +1749,42 @@ export function installInlineCommentOverlay(
     renderedAnchors = [];
 
     const visibleAgents = activeMainAgentIdsOnScreen(bridge);
-    // Automatically close open comment cards & popups when user switches to a different session
+    const visibleKey = visibleAgents.join(",");
+    const switchedSessions = visibleKey !== lastVisibleAgentsKey;
+    if (switchedSessions) {
+      lastVisibleAgentsKey = visibleKey;
+    }
+
+    // Automatically hide (while remembering) open comment cards when switching to another session
     if (
       (openCards.size > 0 || emptyDrawerEl) &&
       drawerMainAgentId &&
       visibleAgents.length > 0 &&
       !visibleAgents.includes(drawerMainAgentId)
     ) {
-      closeDrawer();
+      closeDrawer(true);
       hideHoverCard();
       hideSelectionBar();
       hideComposer();
     }
+
     for (const id of visibleAgents) {
-      if (!commentsByAgent.has(id)) fetchForAgent(id);
+      if (switchedSessions || !commentsByAgent.has(id)) {
+        fetchForAgent(id, switchedSessions);
+      }
+    }
+
+    // Restore remembered open cards when returning to a session
+    if (switchedSessions && openCards.size === 0 && visibleAgents.length > 0) {
+      for (const id of visibleAgents) {
+        const saved = rememberedOpenCardsByAgent.get(id);
+        if (saved && saved.length > 0) {
+          for (const cid of saved) {
+            openSingleCard(id, cid);
+          }
+          break;
+        }
+      }
     }
 
     const messageNodes = document.querySelectorAll(MESSAGE_SELECTOR);
@@ -2169,12 +2245,19 @@ export function installInlineCommentOverlay(
       errorEl.textContent = "";
       try {
         const created = await bridge.createComment(picked.agentId, picked.anchor, commentText);
+        // Bump fetch seq so any older in-flight loadComments cannot overwrite this new comment.
+        fetchSeqByAgent.set(picked.agentId, (fetchSeqByAgent.get(picked.agentId) ?? 0) + 1);
         const existing = commentsByAgent.get(picked.agentId) ?? [];
-        commentsByAgent.set(picked.agentId, [...existing, created]);
+        if (!existing.some((c) => c.id === created.id)) {
+          commentsByAgent.set(picked.agentId, [...existing, created]);
+        }
+        rememberOpenCard(picked.agentId, created.id);
         hideComposer();
         document.getSelection()?.removeAllRanges();
         scheduleRelayout();
-        openDrawer(picked.agentId, created.id);
+        if (activeMainAgentIdsOnScreen(bridge).includes(picked.agentId)) {
+          openDrawer(picked.agentId, created.id);
+        }
       } catch (err) {
         submitting = false;
         submitBtn.textContent = ct.submitCommentBtn;

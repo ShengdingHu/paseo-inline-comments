@@ -79,6 +79,7 @@ export const commentsGetThread = defineRpc({
   name: "inline-comments.thread",
   input: z.object({
     commentId: z.string().min(1),
+    mathColor: z.string().regex(/^#(?:[\da-f]{3}|[\da-f]{6})$/i).optional(),
   }),
   output: z.object({
     comment: commentViewSchema,

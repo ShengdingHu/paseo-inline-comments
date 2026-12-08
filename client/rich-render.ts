@@ -1,10 +1,9 @@
 import type { RenderedMath } from "../shared/contracts";
 
 /**
- * Markdown + LaTeX math HTML renderer for the floating comment drawer.
- * Supports headings, lists, numbered lists, blockquotes, tables, code blocks,
- * bold/italic/inline code (including nested `**\`code\`**`), http/file/paseo/conversation links,
- * and MathJax PNG formulas rendered by `advanced-markdown`.
+ * Theme-aware Markdown + LaTeX math HTML renderer for the floating comment drawer.
+ * Uses Paseo's CSS theme variables (`--colors-foreground`, `--colors-foreground-muted`,
+ * `--colors-border`, `--colors-surface1`, etc.) so both light and dark themes render cleanly.
  */
 
 function escapeHtml(raw: string): string {
@@ -52,15 +51,14 @@ function renderInlineMarkdown(
     return `\u0000TOK${idx}\u0000`;
   };
 
-  // 1. Stash inline code first so math/bold/links inside backticks are never mangled,
-  //    while allowing `**` or `[...]` OUTSIDE backticks to still wrap inline code cleanly!
+  // 1. Inline code
   let text = raw.replace(/`([^`\n]+)`/g, (_m, code: string) =>
     stash(
-      `<code style="padding:1px 5px;border-radius:4px;background:rgba(255,255,255,0.09);font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11.5px;">${escapeHtml(code)}</code>`,
+      `<code style="padding:1px 5px;border-radius:4px;background:var(--colors-surface2, rgba(128,128,128,0.16));color:var(--colors-foreground);font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11.5px;">${escapeHtml(code)}</code>`,
     ),
   );
 
-  // 2. Stash inline math `$ ... $`
+  // 2. Inline math `$ ... $`
   text = text.replace(
     /(?<!\\)\$(?!\$)([^\n$]+?)(?<!\\)\$/g,
     (full, expr: string) => {
@@ -69,12 +67,12 @@ function renderInlineMarkdown(
       const asset = mathAssets[mathKey(clean, false)];
       const html = asset
         ? renderMathImg(asset, false)
-        : `<code style="padding:1px 4px;border-radius:4px;background:rgba(245,158,11,0.12);font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11.5px;">${escapeHtml(clean)}</code>`;
+        : `<code style="padding:1px 4px;border-radius:4px;background:rgba(245,158,11,0.14);color:var(--colors-foreground);font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11.5px;">${escapeHtml(clean)}</code>`;
       return stash(html);
     },
   );
 
-  // 3. Stash Markdown links `[label](href)` and `[label](<href>)` (http, https, file, paseo, conversation, etc.)
+  // 3. Markdown links `[label](href)` and `[label](<href>)`
   text = text.replace(
     /\[([^\]]+)\]\((?:<([^>\n]+)>|([^)\s]+))\)/g,
     (_m, label: string, angleHref: string | undefined, plainHref: string | undefined) => {
@@ -85,13 +83,12 @@ function renderInlineMarkdown(
       );
       if (/^https?:\/\//i.test(href)) {
         return stash(
-          `<a href="${escapeHtml(href)}" target="_blank" rel="noreferrer" title="${escapeHtml(href)}" style="color:#60a5fa;text-decoration:underline;text-underline-offset:2px;">${labelHtml}</a>`,
+          `<a href="${escapeHtml(href)}" target="_blank" rel="noreferrer" title="${escapeHtml(href)}" style="color:var(--colors-accent, #2563eb);text-decoration:underline;text-underline-offset:2px;">${labelHtml}</a>`,
         );
       }
       const title = formatLinkTargetTitle(href);
-      // Render local file:// / conversation:// / paseo:// references cleanly as compact badges with full path in tooltip
       return stash(
-        `<span title="${escapeHtml(title)}" data-copy-path="${escapeHtml(title)}" style="color:#4ade80;text-decoration:underline;text-decoration-color:rgba(74,222,128,0.45);text-underline-offset:2px;cursor:pointer;">${labelHtml}</span>`,
+        `<span title="${escapeHtml(title)}" data-copy-path="${escapeHtml(title)}" style="color:#16a34a;text-decoration:underline;text-decoration-color:rgba(22,163,74,0.45);text-underline-offset:2px;cursor:pointer;">${labelHtml}</span>`,
       );
     },
   );
@@ -102,7 +99,7 @@ function renderInlineMarkdown(
   s = s.replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>");
   s = s.replace(/(?<!\*)\*([^*\n]+)\*(?!\*)/g, "<em>$1</em>");
 
-  // 5. Restore stashed HTML tokens (iterate once more in case a bold wrapped a stashed token)
+  // 5. Restore stashed tokens
   for (let pass = 0; pass < 2; pass += 1) {
     s = s.replace(/\u0000TOK(\d+)\u0000/g, (_m, i: string) => tokens[Number(i)] ?? "");
   }
@@ -119,7 +116,7 @@ export function renderRichMarkdown(
       const fenceMatch = /^```([^\n]*)\n([\s\S]*?)```$/.exec(part);
       if (fenceMatch) {
         const body = fenceMatch[2];
-        return `<pre style="margin:6px 0;padding:8px 10px;border-radius:8px;background:rgba(0,0,0,0.3);border:1px solid rgba(255,255,255,0.08);overflow-x:auto;font:11.5px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace;white-space:pre;">${escapeHtml(body.replace(/\n$/, ""))}</pre>`;
+        return `<pre style="margin:6px 0;padding:8px 10px;border-radius:8px;background:var(--colors-surface1, rgba(128,128,128,0.1));border:1px solid var(--colors-border, rgba(128,128,128,0.2));color:var(--colors-foreground);overflow-x:auto;font:11.5px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace;white-space:pre;">${escapeHtml(body.replace(/\n$/, ""))}</pre>`;
       }
 
       const mathSplit = part.split(/(\$\$[\s\S]+?\$\$)/g);
@@ -130,7 +127,7 @@ export function renderRichMarkdown(
             const expr = dispMatch[1].trim();
             const asset = mathAssets[mathKey(expr, true)];
             if (asset) return renderMathImg(asset, true);
-            return `<pre style="margin:6px 0;padding:8px 10px;border-radius:8px;background:rgba(245,158,11,0.08);overflow-x:auto;font:12px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace;text-align:center;">${escapeHtml(expr)}</pre>`;
+            return `<pre style="margin:6px 0;padding:8px 10px;border-radius:8px;background:rgba(245,158,11,0.1);color:var(--colors-foreground);overflow-x:auto;font:12px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace;text-align:center;">${escapeHtml(expr)}</pre>`;
           }
 
           const lines = chunk.split("\n");
@@ -146,17 +143,17 @@ export function renderRichMarkdown(
             if (hMatch) {
               const sz = hMatch[1].length === 1 ? "14.5px" : hMatch[1].length === 2 ? "13.5px" : "13px";
               out.push(
-                `<div style="font-size:${sz};font-weight:700;margin:6px 0 3px;color:#f4f4f5;">${renderInlineMarkdown(hMatch[2], mathAssets)}</div>`,
+                `<div style="font-size:${sz};font-weight:700;margin:6px 0 3px;color:var(--colors-foreground);">${renderInlineMarkdown(hMatch[2], mathAssets)}</div>`,
               );
               continue;
             }
             if (/^[-*_]{3,}$/.test(trimmed)) {
-              out.push('<div style="height:1px;background:rgba(255,255,255,0.1);margin:8px 0;"></div>');
+              out.push('<div style="height:1px;background:var(--colors-border, rgba(128,128,128,0.22));margin:8px 0;"></div>');
               continue;
             }
             if (trimmed.startsWith("> ")) {
               out.push(
-                `<div style="border-left:2.5px solid rgba(255,255,255,0.22);padding-left:8px;color:#a1a1aa;margin:3px 0;">${renderInlineMarkdown(trimmed.slice(2), mathAssets)}</div>`,
+                `<div style="border-left:2.5px solid var(--colors-border-accent, rgba(128,128,128,0.35));padding-left:8px;color:var(--colors-foreground-muted);margin:3px 0;">${renderInlineMarkdown(trimmed.slice(2), mathAssets)}</div>`,
               );
               continue;
             }
@@ -170,7 +167,7 @@ export function renderRichMarkdown(
             const olMatch = /^\s*(\d+)\.\s+(.+)$/.exec(line);
             if (olMatch) {
               out.push(
-                `<div style="padding-left:18px;text-indent:-14px;margin:2px 0;"><span style="color:#a1a1aa;">${olMatch[1]}.</span> ${renderInlineMarkdown(olMatch[2], mathAssets)}</div>`,
+                `<div style="padding-left:18px;text-indent:-14px;margin:2px 0;"><span style="color:var(--colors-foreground-muted);">${olMatch[1]}.</span> ${renderInlineMarkdown(olMatch[2], mathAssets)}</div>`,
               );
               continue;
             }
@@ -196,7 +193,7 @@ export function renderRichMarkdown(
               const th = headers
                 .map(
                   (h) =>
-                    `<th style="text-align:left;padding:5px 7px;border-bottom:1px solid rgba(255,255,255,0.16);font-size:11.5px;color:#a1a1aa;">${renderInlineMarkdown(h, mathAssets)}</th>`,
+                    `<th style="text-align:left;padding:5px 7px;border-bottom:1px solid var(--colors-border, rgba(128,128,128,0.25));font-size:11.5px;color:var(--colors-foreground-muted);">${renderInlineMarkdown(h, mathAssets)}</th>`,
                 )
                 .join("");
               const tb = bodyRows
@@ -205,7 +202,7 @@ export function renderRichMarkdown(
                     `<tr>${r
                       .map(
                         (c) =>
-                          `<td style="padding:5px 7px;border-bottom:1px solid rgba(255,255,255,0.06);font-size:12px;vertical-align:top;">${renderInlineMarkdown(c, mathAssets)}</td>`,
+                          `<td style="padding:5px 7px;border-bottom:1px solid var(--colors-border, rgba(128,128,128,0.14));font-size:12px;vertical-align:top;color:var(--colors-foreground);">${renderInlineMarkdown(c, mathAssets)}</td>`,
                       )
                       .join("")}</tr>`,
                 )

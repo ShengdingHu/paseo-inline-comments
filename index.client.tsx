@@ -1,4 +1,5 @@
 import type { PluginButtonRegistration, PluginClientContext } from "@getpaseo/plugin/client";
+import { openExternalUrl } from "@getpaseo/plugin/client";
 import { Platform } from "react-native";
 import {
   commentsCancel,
@@ -138,8 +139,8 @@ export default function contribute(client: PluginClientContext) {
         const res = await client.rpc(commentsList, { mainAgentId });
         return res.comments;
       },
-      async getThread(commentId) {
-        return client.rpc(commentsGetThread, { commentId });
+      async getThread(commentId, mathColor) {
+        return client.rpc(commentsGetThread, { commentId, ...(mathColor ? { mathColor } : {}) });
       },
       async createComment(mainAgentId, anchor, comment) {
         const res = await client.rpc(commentsCreate, { mainAgentId, anchor, comment });
@@ -150,6 +151,34 @@ export default function contribute(client: PluginClientContext) {
       },
       async forkComment(commentId) {
         return client.rpc(commentsFork, { commentId });
+      },
+      async openAgent(agentId, workspaceId) {
+        // 1. Try Paseo 0.20+ workspaceLayout API (opens/focuses the agent tab directly in-app)
+        try {
+          const layout = (
+            client as unknown as {
+              workspaceLayout?: (id: string) => {
+                open?: (
+                  target: { panelId: string; params?: Record<string, string> },
+                  opts?: { intent?: "reveal" | "background" | "new" },
+                ) => unknown;
+              };
+            }
+          ).workspaceLayout?.(workspaceId);
+          if (layout && typeof layout.open === "function") {
+            layout.open({ panelId: "paseo/agent", params: { agentId } }, { intent: "reveal" });
+            return true;
+          }
+        } catch {
+          // Fall through to deep link / DOM click fallback
+        }
+        // 2. Try Paseo deep link
+        try {
+          await openExternalUrl(`paseo://agent/${agentId}`);
+          return true;
+        } catch {
+          return false;
+        }
       },
       async setResolved(commentId, resolved) {
         const res = await client.rpc(commentsSetResolved, { commentId, resolved });

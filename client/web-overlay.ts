@@ -129,7 +129,13 @@ interface DomWindow {
   readonly innerWidth: number;
   readonly innerHeight: number;
   readonly location?: { readonly href?: string; readonly pathname?: string };
-  getComputedStyle?(el: DomElement): { readonly position: string; readonly zIndex: string };
+  getComputedStyle?(el: DomElement): {
+    readonly position: string;
+    readonly zIndex: string;
+    readonly color?: string;
+    readonly backgroundColor?: string;
+    getPropertyValue?(name: string): string;
+  };
   requestAnimationFrame(callback: () => void): number;
   cancelAnimationFrame(handle: number): void;
   addEventListener(type: string, listener: () => void, capture?: boolean): void;
@@ -159,10 +165,11 @@ export interface CommentThreadPayload {
 
 export interface WebCommentBridge {
   loadComments(mainAgentId: string): Promise<CommentView[]>;
-  getThread(commentId: string): Promise<CommentThreadPayload>;
+  getThread(commentId: string, mathColor?: string): Promise<CommentThreadPayload>;
   createComment(mainAgentId: string, anchor: CommentAnchor, comment: string): Promise<CommentView>;
   replyComment(commentId: string, text: string): Promise<void>;
   forkComment(commentId: string): Promise<{ agentId: string; workspaceId: string; created: boolean }>;
+  openAgent(agentId: string, workspaceId: string): Promise<boolean>;
   setResolved(commentId: string, resolved: boolean): Promise<CommentView>;
   deleteComment(commentId: string): Promise<void>;
   cancelComment(commentId: string): Promise<void>;
@@ -577,6 +584,30 @@ function formatRelativeTime(ts: number): string {
 let toastEl: DomElement | null = null;
 let toastTimer: ReturnType<typeof setTimeout> | null = null;
 
+function cssColorToHex(raw: string | undefined | null): string | null {
+  if (!raw) return null;
+  const s = raw.trim();
+  if (/^#(?:[\da-f]{3}|[\da-f]{6})$/i.test(s)) return s;
+  const m = /^rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)/i.exec(s);
+  if (!m) return null;
+  const hex = (n: number) => Math.max(0, Math.min(255, n)).toString(16).padStart(2, "0");
+  return `#${hex(Number(m[1]))}${hex(Number(m[2]))}${hex(Number(m[3]))}`;
+}
+
+/** Read the active Paseo foreground text color in #rrggbb so MathJax formulas match light & dark themes. */
+function resolveForegroundHex(sampleEl?: DomElement | null): string {
+  try {
+    const cs = window.getComputedStyle?.(sampleEl ?? document.body);
+    const varHex = cssColorToHex(cs?.getPropertyValue?.("--colors-foreground"));
+    if (varHex) return varHex;
+    const fgHex = cssColorToHex(cs?.color);
+    if (fgHex) return fgHex;
+  } catch {
+    // ignore
+  }
+  return "#f4f4f5";
+}
+
 function showToast(message: string): void {
   toastEl?.remove();
   if (toastTimer !== null) clearTimeout(toastTimer);
@@ -801,7 +832,7 @@ export function installInlineCommentOverlay(
       renderDrawer();
     }
     try {
-      const payload = await bridge.getThread(commentId);
+      const payload = await bridge.getThread(commentId, resolveForegroundHex(drawerEl));
       if (disposed || drawerCommentId !== commentId) return;
       const prevMsgCount =
         drawerThread && drawerThread.comment.id === commentId
@@ -1032,18 +1063,18 @@ export function installInlineCommentOverlay(
         justifyContent: "center",
         borderRadius: "5px",
         cursor: "pointer",
-        color: "var(--colors-foreground-muted, #a1a1aa)",
+        color: "var(--colors-foreground-muted, #71717a)",
         fontSize: "12px",
         flexShrink: "0",
         userSelect: "none",
       });
       btn.addEventListener("mouseenter", () => {
-        btn.style.background = "rgba(255,255,255,0.08)";
+        btn.style.background = "var(--colors-interaction-highlight, rgba(128,128,128,0.14))";
         if (hoverColor) btn.style.color = hoverColor;
       });
       btn.addEventListener("mouseleave", () => {
         btn.style.background = "transparent";
-        btn.style.color = "var(--colors-foreground-muted, #a1a1aa)";
+        btn.style.color = "var(--colors-foreground-muted, #71717a)";
       });
       btn.addEventListener("click", (e) => {
         e.stopPropagation();
@@ -1090,8 +1121,8 @@ export function installInlineCommentOverlay(
       justifyContent: "space-between",
       gap: "8px",
       padding: "10px 10px 9px 12px",
-      borderBottom: "1px solid var(--colors-border, rgba(255,255,255,0.08))",
-      background: "var(--colors-surface1, rgba(255,255,255,0.025))",
+      borderBottom: "1px solid var(--colors-border, rgba(128,128,128,0.18))",
+      background: "var(--colors-surface1, rgba(128,128,128,0.05))",
       flexShrink: "0",
     });
 
@@ -1105,7 +1136,7 @@ export function installInlineCommentOverlay(
       paddingLeft: "8px",
       fontSize: "12.5px",
       lineHeight: "1.45",
-      color: "var(--colors-foreground-muted, #d4d4d8)",
+      color: "var(--colors-foreground-muted, #52525b)",
       cursor: "pointer",
       wordBreak: "break-word",
     });
@@ -1145,51 +1176,80 @@ export function installInlineCommentOverlay(
       actions.appendChild(makeIconBtn("›", "下一条评论", () => switchTo(activeIdx + 1)));
     }
 
-    // Fork button: promote this comment into a real visible sidebar session under the main session
+    // Helper to jump to a forked session (via Paseo workspaceLayout / deep link / sidebar DOM click)
+    const jumpToForkedSession = async (targetAgentId: string, targetWorkspaceId: string) => {
+      const ok = await bridge.openAgent(targetAgentId, targetWorkspaceId);
+      if (ok) {
+        closeDrawer();
+        return;
+      }
+      // Fallback: look for the forked session row or tab in Paseo's DOM and click it
+      const tab = document.querySelector(`[data-testid="workspace-tab-agent_${targetAgentId}"]`);
+      if (tab && typeof (tab as unknown as { click?: () => void }).click === "function") {
+        (tab as unknown as { click: () => void }).click();
+        closeDrawer();
+        return;
+      }
+      const anyRow = document.querySelector(`[data-testid*="${targetAgentId}"]`);
+      if (anyRow && typeof (anyRow as unknown as { click?: () => void }).click === "function") {
+        (anyRow as unknown as { click: () => void }).click();
+        closeDrawer();
+        return;
+      }
+      showToast("已在左侧边栏展开，请从左侧会话列表打开");
+    };
+
+    // Fork button: create a visible sidebar Fork session, or jump straight to it if already forked
     let forking = false;
-    actions.appendChild(
-      makeIconBtn(
-        "⑂",
-        activeComment.forkedAgentId
-          ? "已在侧边栏展开为 Fork 会话（点击再次定位/打开）"
-          : "展开为独立 Fork 会话（显示在左侧边栏）",
-        () => {
-          if (forking) return;
-          forking = true;
-          void bridge
-            .forkComment(activeComment.id)
-            .then((res) => {
-              forking = false;
-              const ownerId = activeComment.mainAgentId;
-              const list = commentsByAgent.get(ownerId) ?? [];
-              commentsByAgent.set(
-                ownerId,
-                list.map((c) =>
-                  c.id === activeComment.id ? { ...c, forkedAgentId: res.agentId } : c,
-                ),
-              );
-              if (drawerThread?.comment.id === activeComment.id) {
-                drawerThread = {
-                  ...drawerThread,
-                  comment: { ...drawerThread.comment, forkedAgentId: res.agentId },
-                };
-              }
-              showToast(
-                res.created
-                  ? "已在侧边栏创建 Fork 会话"
-                  : "该评论已有对应的 Fork 会话（见左侧边栏）",
-              );
-              renderDrawer();
-            })
-            .catch((err) => {
-              forking = false;
-              drawerError = err instanceof Error ? err.message : "创建 Fork 会话失败";
-              renderDrawer();
-            });
-        },
-        "#60a5fa",
-      ),
+    const isForked = Boolean(activeComment.forkedAgentId);
+    const forkBtn = makeIconBtn(
+      "⑂",
+      isForked
+        ? "跳转到已创建的 Fork 会话"
+        : "展开为独立 Fork 会话（显示在左侧边栏）",
+      () => {
+        if (activeComment.forkedAgentId) {
+          void jumpToForkedSession(activeComment.forkedAgentId, activeComment.workspaceId);
+          return;
+        }
+        if (forking) return;
+        forking = true;
+        void bridge
+          .forkComment(activeComment.id)
+          .then(async (res) => {
+            forking = false;
+            const ownerId = activeComment.mainAgentId;
+            const list = commentsByAgent.get(ownerId) ?? [];
+            commentsByAgent.set(
+              ownerId,
+              list.map((c) =>
+                c.id === activeComment.id ? { ...c, forkedAgentId: res.agentId } : c,
+              ),
+            );
+            if (drawerThread?.comment.id === activeComment.id) {
+              drawerThread = {
+                ...drawerThread,
+                running: false,
+                comment: { ...drawerThread.comment, forkedAgentId: res.agentId },
+              };
+            }
+            stopDrawerPolling();
+            showToast(res.created ? "已创建 Fork 会话" : "已关联到 Fork 会话");
+            renderDrawer();
+          })
+          .catch((err) => {
+            forking = false;
+            drawerError = err instanceof Error ? err.message : "创建 Fork 会话失败";
+            renderDrawer();
+          });
+      },
+      "#3b82f6",
     );
+    if (isForked) {
+      forkBtn.style.color = "#3b82f6";
+      forkBtn.style.background = "rgba(59, 130, 246, 0.14)";
+    }
+    actions.appendChild(forkBtn);
 
     // Confirm button: closes the floating card while keeping the underline permanently
     actions.appendChild(
@@ -1219,6 +1279,57 @@ export function installInlineCommentOverlay(
     );
     topBar.appendChild(actions);
     drawerEl.appendChild(topBar);
+
+    // 2. If this comment has already been forked into a real sidebar session, show a clean redirect card
+    if (activeComment.forkedAgentId) {
+      const forkedId = activeComment.forkedAgentId;
+      const forkedBox = document.createElement("div");
+      Object.assign(forkedBox.style, {
+        padding: "18px 14px",
+        display: "flex",
+        flexDirection: "column",
+        alignItems: "center",
+        textAlign: "center",
+        gap: "10px",
+      });
+
+      const notice = document.createElement("div");
+      notice.textContent = "该评论已 Fork 为独立会话，不在此处显示。";
+      Object.assign(notice.style, {
+        fontSize: "12.5px",
+        color: "var(--colors-foreground-muted, #71717a)",
+        lineHeight: "1.5",
+      });
+      forkedBox.appendChild(notice);
+
+      const jumpBtn = document.createElement("div");
+      jumpBtn.setAttribute("role", "button");
+      jumpBtn.textContent = "⑂ 跳转到 Fork 会话 →";
+      Object.assign(jumpBtn.style, {
+        padding: "6px 14px",
+        borderRadius: "8px",
+        background: "rgba(59, 130, 246, 0.14)",
+        border: "1px solid rgba(59, 130, 246, 0.35)",
+        color: "#3b82f6",
+        fontSize: "12.5px",
+        fontWeight: "600",
+        cursor: "pointer",
+      });
+      jumpBtn.addEventListener("mouseenter", () => {
+        jumpBtn.style.background = "rgba(59, 130, 246, 0.24)";
+      });
+      jumpBtn.addEventListener("mouseleave", () => {
+        jumpBtn.style.background = "rgba(59, 130, 246, 0.14)";
+      });
+      jumpBtn.addEventListener("click", () => {
+        void jumpToForkedSession(forkedId, activeComment.workspaceId);
+      });
+      forkedBox.appendChild(jumpBtn);
+
+      drawerEl.appendChild(forkedBox);
+      positionDrawer();
+      return;
+    }
 
     // 2. Threaded messages (user comment + author reply + follow-ups)
     const body = document.createElement("div");
@@ -1313,7 +1424,7 @@ export function installInlineCommentOverlay(
     const footer = document.createElement("div");
     Object.assign(footer.style, {
       padding: "8px 10px",
-      borderTop: "1px solid var(--colors-border, rgba(255,255,255,0.08))",
+      borderTop: "1px solid var(--colors-border, rgba(128,128,128,0.18))",
       display: "flex",
       alignItems: "flex-end",
       gap: "6px",
@@ -1333,9 +1444,9 @@ export function installInlineCommentOverlay(
       maxHeight: "100px",
       padding: "7px 9px",
       borderRadius: "8px",
-      border: "1px solid var(--colors-border, rgba(255,255,255,0.12))",
-      background: "var(--colors-surface0, rgba(0,0,0,0.22))",
-      color: "var(--colors-foreground, #f4f4f5)",
+      border: "1px solid var(--colors-border, rgba(128,128,128,0.24))",
+      background: "var(--colors-surface0, transparent)",
+      color: "var(--colors-foreground)",
       font: "12.5px/1.4 system-ui, -apple-system, sans-serif",
       outline: "none",
     });
@@ -1623,8 +1734,9 @@ export function installInlineCommentOverlay(
       whiteSpace: "nowrap",
       color: "var(--colors-foreground, #f4f4f5)",
     });
-    const statusHint =
-      entry.comment.runtimeStatus === "running"
+    const statusHint = entry.comment.forkedAgentId
+      ? " · 已 Fork"
+      : entry.comment.runtimeStatus === "running"
         ? " · 作者回复中…"
         : entry.comment.replyCount > 0
           ? ` · ${entry.comment.replyCount} 条回复`
@@ -1634,7 +1746,7 @@ export function installInlineCommentOverlay(
 
     const expandBtn = document.createElement("div");
     expandBtn.setAttribute("role", "button");
-    expandBtn.textContent = "展开评论 →";
+    expandBtn.textContent = entry.comment.forkedAgentId ? "查看 Fork →" : "展开评论 →";
     Object.assign(expandBtn.style, {
       flexShrink: "0",
       padding: "3px 9px",

@@ -29,8 +29,8 @@ export default function contribute(server: PluginServerContext) {
     comments: await listComments(paseo, mainAgentId),
   }));
 
-  server.handle(commentsGetThread, async ({ commentId }, { paseo }) =>
-    getCommentThread(paseo, commentId),
+  server.handle(commentsGetThread, async ({ commentId, mathColor }, { paseo }) =>
+    getCommentThread(paseo, commentId, mathColor),
   );
 
   server.handle(commentsCreate, async (input, { paseo }) => ({

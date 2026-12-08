@@ -230,22 +230,25 @@ const cache = new Map<string, RenderedMath | null>();
 export async function renderMathAssetsForTexts(
   _paseo: unknown,
   texts: readonly string[],
+  color = "#f4f4f5",
 ): Promise<Record<string, RenderedMath>> {
+  const normColor = color.toLowerCase();
   const result: Record<string, RenderedMath> = {};
-  const jobs: Array<{ key: string; expression: string; display: boolean }> = [];
+  const jobs: Array<{ key: string; cacheKey: string; expression: string; display: boolean }> = [];
   const queued = new Set<string>();
 
   for (const text of texts) {
     if (!text.includes("$")) continue;
     for (const item of extractExpressions(text)) {
       const key = mathAssetKey(item.expression, item.display);
+      const cacheKey = `${normColor}|${key}`;
       if (queued.has(key)) continue;
       queued.add(key);
-      if (cache.has(key)) {
-        const hit = cache.get(key);
+      if (cache.has(cacheKey)) {
+        const hit = cache.get(cacheKey);
         if (hit) result[key] = hit;
       } else {
-        jobs.push({ key, ...item });
+        jobs.push({ key, cacheKey, ...item });
       }
     }
   }
@@ -261,7 +264,7 @@ export async function renderMathAssetsForTexts(
           {
             expression: job.expression,
             display: job.display,
-            color: "#f4f4f5",
+            color: normColor,
             density: 2,
           },
         )) as
@@ -274,10 +277,10 @@ export async function renderMathAssetsForTexts(
             height: rendered.height,
             baseline: rendered.baseline,
           };
-          cache.set(job.key, asset);
+          cache.set(job.cacheKey, asset);
           result[job.key] = asset;
         } else {
-          cache.set(job.key, null);
+          cache.set(job.cacheKey, null);
         }
       } catch {
         // Do not permanently cache transient RPC errors

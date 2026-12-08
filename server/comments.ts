@@ -246,6 +246,7 @@ async function hydrateComment(paseo: PaseoApi, record: CommentRecord): Promise<C
 export async function getCommentThread(
   paseo: PaseoApi,
   commentId: string,
+  mathColor?: string,
 ): Promise<{
   comment: CommentView;
   messages: CommentMessage[];
@@ -327,7 +328,7 @@ export async function getCommentThread(
   };
 
   const assistantTexts = messages.filter((m) => m.role === "assistant").map((m) => m.text);
-  const mathAssets = await renderMathAssetsForTexts(paseo, assistantTexts).catch(() => ({}));
+  const mathAssets = await renderMathAssetsForTexts(paseo, assistantTexts, mathColor).catch(() => ({}));
 
   return {
     comment,
@@ -528,6 +529,13 @@ export async function forkComment(
       "inline-comment.main": record.mainAgentId,
     },
   });
+
+  // Archive the hidden background comment agent once promoted to a visible Fork session
+  try {
+    await paseo.agents.ref(record.backingAgentId).archive();
+  } catch {
+    // best effort
+  }
 
   const now = Date.now();
   store.upsertComment({

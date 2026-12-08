@@ -6,6 +6,7 @@ import type {
   RenderedMath,
 } from "../shared/contracts";
 import { renderRichMarkdown } from "./rich-render";
+import { getStrings } from "./i18n";
 
 /**
  * Pure-DOM Feishu-style inline comments overlay for Paseo Web / Desktop.
@@ -895,7 +896,7 @@ export function installInlineCommentOverlay(
     } catch (err) {
       if (disposed || openCards.get(commentId) !== card) return;
       card.loading = false;
-      card.error = err instanceof Error ? err.message : "加载评论失败";
+      card.error = err instanceof Error ? err.message : getStrings().loadingFailed;
       renderCard(card);
     }
   };
@@ -1149,7 +1150,7 @@ export function installInlineCommentOverlay(
         borderBottom: "1px solid var(--colors-border, rgba(128,128,128,0.18))",
       });
       const ttl = document.createElement("span");
-      ttl.textContent = "划词评论";
+      ttl.textContent = getStrings().pluginTitle;
       Object.assign(ttl.style, { fontSize: "12.5px", fontWeight: "600" });
       hdr.appendChild(ttl);
       const cls = document.createElement("div");
@@ -1161,7 +1162,7 @@ export function installInlineCommentOverlay(
       panel.appendChild(hdr);
 
       const txt = document.createElement("div");
-      txt.textContent = "在左侧对话中选中任意一句话，点击「💬 评论」（或按 C 键）即可发起评论。";
+      txt.textContent = getStrings().emptyGuide;
       Object.assign(txt.style, {
         padding: "16px 14px",
         fontSize: "12.5px",
@@ -1304,7 +1305,7 @@ export function installInlineCommentOverlay(
 
     const quoteLine = document.createElement("div");
     quoteLine.textContent = `“${truncateText(activeComment.anchor.selectedText, 100)}”`;
-    quoteLine.setAttribute("title", "点击定位原文");
+    quoteLine.setAttribute("title", getStrings().pluginTitle);
     Object.assign(quoteLine.style, {
       flex: "1",
       minWidth: "0",
@@ -1345,17 +1346,16 @@ export function installInlineCommentOverlay(
         closeDrawer();
         return;
       }
-      showToast("已在左侧边栏展开，请从左侧会话列表打开");
+      showToast(getStrings().forkedToast);
     };
 
     // Fork button
+    const t = getStrings();
     let forking = false;
     const isForked = Boolean(activeComment.forkedAgentId);
     const forkBtn = makeIconBtn(
       "⑂",
-      isForked
-        ? "跳转到已创建的 Fork 会话"
-        : "展开为独立 Fork 会话（显示在左侧边栏）",
+      isForked ? t.forkTooltipJump : t.forkTooltipCreate,
       () => {
         if (activeComment.forkedAgentId) {
           void jumpToForkedSession(activeComment.forkedAgentId, activeComment.workspaceId);
@@ -1383,12 +1383,12 @@ export function installInlineCommentOverlay(
               };
             }
             stopCardPolling(card);
-            showToast(res.created ? "已创建 Fork 会话" : "已关联到 Fork 会话");
+            showToast(t.forkedToast);
             renderCard(card);
           })
           .catch((err) => {
             forking = false;
-            card.error = err instanceof Error ? err.message : "创建 Fork 会话失败";
+            card.error = err instanceof Error ? err.message : t.sendFailed;
             renderCard(card);
           });
       },
@@ -1402,14 +1402,14 @@ export function installInlineCommentOverlay(
 
     // Confirm button: closes only THIS card while keeping the underline and other open cards
     actions.appendChild(
-      makeIconBtn("✓", "确认收起（保留划线）", () => closeCard(activeComment.id), "#22c55e"),
+      makeIconBtn("✓", t.closeTooltip, () => closeCard(activeComment.id), "#22c55e"),
     );
 
     // Delete button: permanently removes this comment and its underline
     actions.appendChild(
       makeIconBtn(
         "⌫",
-        "删除评论",
+        t.deleteTooltip,
         () => {
           const deletingId = activeComment.id;
           const ownerId = activeComment.mainAgentId;
@@ -1442,7 +1442,7 @@ export function installInlineCommentOverlay(
       });
 
       const notice = document.createElement("div");
-      notice.textContent = "该评论已 Fork 为独立会话，不在此处显示。";
+      notice.textContent = t.forkedNotice;
       Object.assign(notice.style, {
         fontSize: "12.5px",
         color: "var(--colors-foreground-muted, #71717a)",
@@ -1452,7 +1452,7 @@ export function installInlineCommentOverlay(
 
       const jumpBtn = document.createElement("div");
       jumpBtn.setAttribute("role", "button");
-      jumpBtn.textContent = "⑂ 跳转到 Fork 会话 →";
+      jumpBtn.textContent = t.forkedJumpBtn;
       Object.assign(jumpBtn.style, {
         padding: "6px 14px",
         borderRadius: "8px",
@@ -1505,7 +1505,7 @@ export function installInlineCommentOverlay(
       });
 
       const badge = document.createElement("div");
-      badge.textContent = isErr ? "出错" : isAuthor ? "作者" : "我";
+      badge.textContent = isErr ? t.badgeError : isAuthor ? t.badgeAuthor : t.badgeMe;
       Object.assign(badge.style, {
         fontSize: "11px",
         fontWeight: "600",
@@ -1533,7 +1533,7 @@ export function installInlineCommentOverlay(
 
     if (isRunning) {
       const thinking = document.createElement("div");
-      thinking.textContent = "作者回复中…";
+      thinking.textContent = t.authorReplying;
       Object.assign(thinking.style, {
         fontSize: "12px",
         color: "#f59e0b",
@@ -1542,7 +1542,7 @@ export function installInlineCommentOverlay(
       body.appendChild(thinking);
     } else if (card.loading && msgs.length <= 1) {
       const loadingEl = document.createElement("div");
-      loadingEl.textContent = "加载中…";
+      loadingEl.textContent = "…";
       Object.assign(loadingEl.style, {
         fontSize: "12px",
         color: "var(--colors-foreground-muted, #71717a)",
@@ -1578,7 +1578,7 @@ export function installInlineCommentOverlay(
     const textarea = document.createElement("textarea") as unknown as DomTextArea;
     textarea.rows = 1;
     textarea.value = card.draftValue;
-    textarea.placeholder = "继续追问… (Enter 发送)";
+    textarea.placeholder = t.followUpPlaceholder;
     Object.assign(textarea.style, {
       flex: "1",
       minWidth: "0",
@@ -1633,14 +1633,14 @@ export function installInlineCommentOverlay(
         const curInput = card.el.querySelector("textarea") as unknown as DomTextArea | null;
         if (curInput) curInput.value = text;
         card.draftValue = text;
-        card.error = err instanceof Error ? err.message : "发送失败";
+        card.error = err instanceof Error ? err.message : t.sendFailed;
         renderCard(card);
       }
     };
 
     const actionBtn = document.createElement("div");
     actionBtn.setAttribute("role", "button");
-    actionBtn.textContent = isRunning ? "停止" : card.sending ? "…" : "发送";
+    actionBtn.textContent = isRunning ? t.stopBtn : card.sending ? t.sendingBtn : t.sendBtn;
     Object.assign(actionBtn.style, {
       padding: "6px 10px",
       borderRadius: "7px",
@@ -1878,19 +1878,20 @@ export function installInlineCommentOverlay(
       whiteSpace: "nowrap",
       color: "var(--colors-foreground, #f4f4f5)",
     });
+    const pt = getStrings();
     const statusHint = entry.comment.forkedAgentId
-      ? " · 已 Fork"
+      ? pt.previewForked
       : entry.comment.runtimeStatus === "running"
-        ? " · 作者回复中…"
+        ? pt.previewReplying
         : entry.comment.replyCount > 0
-          ? ` · ${entry.comment.replyCount} 条回复`
+          ? ` · ${pt.mobileReplyCount(entry.comment.replyCount)}`
           : "";
     preview.textContent = `${truncateText(entry.comment.initialComment, 28)}${statusHint}`;
     card.appendChild(preview);
 
     const expandBtn = document.createElement("div");
     expandBtn.setAttribute("role", "button");
-    expandBtn.textContent = entry.comment.forkedAgentId ? "查看 Fork →" : "展开评论 →";
+    expandBtn.textContent = entry.comment.forkedAgentId ? pt.previewViewFork : pt.previewExpand;
     Object.assign(expandBtn.style, {
       flexShrink: "0",
       padding: "3px 9px",
@@ -2081,9 +2082,10 @@ export function installInlineCommentOverlay(
     });
     card.appendChild(quote);
 
+    const ct = getStrings();
     const textarea = document.createElement("textarea") as unknown as DomTextArea;
     textarea.rows = 3;
-    textarea.placeholder = "写下你的评论或追问（Enter 发送，Shift+Enter 换行）…";
+    textarea.placeholder = ct.newCommentPlaceholder;
     Object.assign(textarea.style, {
       width: "100%",
       boxSizing: "border-box",
@@ -2122,7 +2124,7 @@ export function installInlineCommentOverlay(
 
     const cancelBtn = document.createElement("div");
     cancelBtn.setAttribute("role", "button");
-    cancelBtn.textContent = "取消";
+    cancelBtn.textContent = ct.cancelBtn;
     Object.assign(cancelBtn.style, {
       padding: "4px 10px",
       borderRadius: "6px",
@@ -2139,7 +2141,7 @@ export function installInlineCommentOverlay(
 
     const submitBtn = document.createElement("div");
     submitBtn.setAttribute("role", "button");
-    submitBtn.textContent = "发送评论";
+    submitBtn.textContent = ct.submitCommentBtn;
     Object.assign(submitBtn.style, {
       padding: "4px 12px",
       borderRadius: "6px",
@@ -2162,7 +2164,7 @@ export function installInlineCommentOverlay(
         return;
       }
       submitting = true;
-      submitBtn.textContent = "发送中…";
+      submitBtn.textContent = ct.submittingBtn;
       submitBtn.style.opacity = "0.7";
       errorEl.textContent = "";
       try {
@@ -2175,9 +2177,9 @@ export function installInlineCommentOverlay(
         openDrawer(picked.agentId, created.id);
       } catch (err) {
         submitting = false;
-        submitBtn.textContent = "发送评论";
+        submitBtn.textContent = ct.submitCommentBtn;
         submitBtn.style.opacity = "1";
-        errorEl.textContent = err instanceof Error ? err.message : "评论发送失败";
+        errorEl.textContent = err instanceof Error ? err.message : ct.commentFailed;
       }
     };
 
@@ -2247,23 +2249,20 @@ export function installInlineCommentOverlay(
 
     const btn = document.createElement("div");
     btn.setAttribute("role", "button");
-    btn.textContent = "💬 评论";
-    const hint = document.createElement("span");
-    hint.textContent = "C";
-    Object.assign(hint.style, {
-      marginLeft: "5px",
-      fontSize: "11px",
-      color: "var(--colors-foreground-muted, #a1a1aa)",
-    });
-    btn.appendChild(hint);
+    btn.setAttribute("title", getStrings().selectionTooltip);
+    btn.setAttribute("aria-label", getStrings().selectionTooltip);
+    btn.innerHTML =
+      '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
+      '<path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/>' +
+      '<path d="M13 8H7"/><path d="M17 12H7"/></svg>';
     Object.assign(btn.style, {
       display: "flex",
       alignItems: "center",
+      justifyContent: "center",
+      width: "28px",
       height: "26px",
-      padding: "0 10px",
       borderRadius: "999px",
       cursor: "pointer",
-      fontWeight: "500",
     });
     btn.addEventListener("mouseenter", () => {
       btn.style.background = "var(--colors-interaction-highlight, rgba(255,255,255,0.08))";
@@ -2395,10 +2394,25 @@ export function installInlineCommentOverlay(
     if (event.shiftKey || event.key === "Shift") checkSelection();
   };
 
+  let selectionChangeTimer: ReturnType<typeof setTimeout> | null = null;
   const onSelectionChange = () => {
-    if (!selectionBar) return;
     const sel = document.getSelection();
-    if (!sel || sel.isCollapsed) hideSelectionBar();
+    if (!sel || sel.isCollapsed) {
+      if (selectionBar) hideSelectionBar();
+      return;
+    }
+    if (selectionChangeTimer !== null) clearTimeout(selectionChangeTimer);
+    selectionChangeTimer = setTimeout(() => {
+      selectionChangeTimer = null;
+      if (!disposed && !composerCard) checkSelection();
+    }, 180);
+  };
+
+  const onTouchEnd = (event: DomEvent) => {
+    if (isInsidePluginUi(event.target)) return;
+    setTimeout(() => {
+      if (!disposed && !composerCard) checkSelection();
+    }, 80);
   };
 
   const onScrollOrResize = () => {
@@ -2412,6 +2426,7 @@ export function installInlineCommentOverlay(
 
   document.addEventListener("mousedown", onMouseDown, true);
   document.addEventListener("mouseup", onMouseUp);
+  document.addEventListener("touchend", onTouchEnd);
   document.addEventListener("mousemove", onMouseMove);
   document.addEventListener("click", onClick);
   document.addEventListener("keydown", onKeyDown, true);
@@ -2448,12 +2463,14 @@ export function installInlineCommentOverlay(
     disposed = true;
     clearInterval(pollTimer);
     if (flashTimer !== null) clearTimeout(flashTimer);
+    if (selectionChangeTimer !== null) clearTimeout(selectionChangeTimer);
     clearHoverTimer();
     if (layoutFrame !== null) window.cancelAnimationFrame(layoutFrame);
     unsubscribeChanges();
     observer.disconnect();
     document.removeEventListener("mousedown", onMouseDown, true);
     document.removeEventListener("mouseup", onMouseUp);
+    document.removeEventListener("touchend", onTouchEnd);
     document.removeEventListener("mousemove", onMouseMove);
     document.removeEventListener("click", onClick);
     document.removeEventListener("keydown", onKeyDown, true);

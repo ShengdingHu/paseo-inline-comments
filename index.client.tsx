@@ -16,6 +16,8 @@ import {
   installInlineCommentOverlay,
   type InlineCommentOverlayController,
 } from "./client/web-overlay";
+import { createMobileCommentsSheet } from "./client/mobile-sheet";
+import { getStrings } from "./client/i18n";
 
 interface AgentLike {
   id: string;
@@ -29,8 +31,93 @@ export default function contribute(client: PluginClientContext) {
   const cleanups: Array<() => void> = [];
   const pills = new Map<string, PluginButtonRegistration>();
   const knownAgents = new Set<string>();
+  const changeListeners = new Set<(mainAgentId: string) => void>();
   let disposed = false;
   let overlay: InlineCommentOverlayController | null = null;
+  const t = getStrings();
+
+  const unsubscribeEvents = client.subscribe(commentsEvents, {}, (event) => {
+    for (const listener of changeListeners) {
+      try {
+        listener(event.mainAgentId);
+      } catch {
+        // ignore
+      }
+    }
+  });
+  cleanups.push(unsubscribeEvents);
+
+  const openAgent = async (agentId: string, workspaceId: string): Promise<boolean> => {
+    // 1. Try Paseo 0.20+ workspaceLayout API (opens/focuses the agent tab directly in-app)
+    try {
+      const layout = (
+        client as unknown as {
+          workspaceLayout?: (id: string) => {
+            open?: (
+              target: { panelId: string; params?: Record<string, string> },
+              opts?: { intent?: "reveal" | "background" | "new" },
+            ) => unknown;
+          };
+        }
+      ).workspaceLayout?.(workspaceId);
+      if (layout && typeof layout.open === "function") {
+        layout.open({ panelId: "paseo/agent", params: { agentId } }, { intent: "reveal" });
+        return true;
+      }
+    } catch {
+      // Fall through to deep link / DOM click fallback
+    }
+    // 2. Try Paseo deep link
+    try {
+      await openExternalUrl(`paseo://agent/${agentId}`);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+
+  const sharedBridge = {
+    async loadComments(mainAgentId: string) {
+      const res = await client.rpc(commentsList, { mainAgentId });
+      return res.comments;
+    },
+    async getThread(commentId: string, mathColor?: string) {
+      return client.rpc(commentsGetThread, { commentId, ...(mathColor ? { mathColor } : {}) });
+    },
+    async createComment(
+      mainAgentId: string,
+      anchor: Parameters<typeof commentsCreate.input.parse>[0]["anchor"],
+      comment: string,
+    ) {
+      const res = await client.rpc(commentsCreate, { mainAgentId, anchor, comment });
+      return res.comment;
+    },
+    async replyComment(commentId: string, text: string) {
+      await client.rpc(commentsReply, { commentId, text });
+    },
+    async forkComment(commentId: string) {
+      return client.rpc(commentsFork, { commentId });
+    },
+    openAgent,
+    async setResolved(commentId: string, resolved: boolean) {
+      const res = await client.rpc(commentsSetResolved, { commentId, resolved });
+      return res.comment;
+    },
+    async deleteComment(commentId: string) {
+      await client.rpc(commentsDelete, { commentId });
+    },
+    async cancelComment(commentId: string) {
+      await client.rpc(commentsCancel, { commentId });
+    },
+    subscribeChanges(listener: (mainAgentId: string) => void) {
+      changeListeners.add(listener);
+      return () => {
+        changeListeners.delete(listener);
+      };
+    },
+  };
+
+  const MobileCommentsSheet = createMobileCommentsSheet(sharedBridge);
 
   const removePill = (agentId: string) => {
     pills.get(agentId)?.remove();
@@ -51,22 +138,28 @@ export default function contribute(client: PluginClientContext) {
       removePill(agent.id);
       return;
     }
-    if (pills.has(agent.id) || Platform.OS !== "web") return;
+    if (pills.has(agent.id)) return;
     try {
       const reg = client.addComposerPill({
         id: "inline-comments",
         workspaceId: agent.workspaceId,
         agentId: agent.id,
         button: {
-          title: "划词评论（页内侧边栏）",
+          title: t.composerTooltip,
           icon: "MessageSquareText",
-          label: "评论",
-          behavior: {
-            kind: "action",
-            onPress() {
-              overlay?.openDrawer(agent.id);
-            },
-          },
+          label: "",
+          behavior:
+            Platform.OS === "web"
+              ? {
+                  kind: "action",
+                  onPress() {
+                    overlay?.openDrawer(agent.id);
+                  },
+                }
+              : {
+                  kind: "popover",
+                  Content: MobileCommentsSheet,
+                },
         },
       });
       pills.set(agent.id, reg);
@@ -95,32 +188,20 @@ export default function contribute(client: PluginClientContext) {
     );
   }
 
-  // Command Center shortcut opens the in-place floating drawer (never a separate page).
-  cleanups.push(
-    client.addCommandCenterItem({
-      id: "inline-comments-open",
-      title: "划词评论：展开侧边栏",
-      icon: "MessageSquareText",
-      keywords: ["comment", "comments", "annotation", "feishu", "评论", "批注", "划词"],
-      context: "agent",
-      onSelect({ agent }) {
-        overlay?.openDrawer(agent.id);
-      },
-    }),
-  );
-
+  // Command Center shortcut opens the in-place floating drawer on web.
   if (Platform.OS === "web") {
-    const changeListeners = new Set<(mainAgentId: string) => void>();
-    const unsubscribeEvents = client.subscribe(commentsEvents, {}, (event) => {
-      for (const listener of changeListeners) {
-        try {
-          listener(event.mainAgentId);
-        } catch {
-          // ignore
-        }
-      }
-    });
-    cleanups.push(unsubscribeEvents);
+    cleanups.push(
+      client.addCommandCenterItem({
+        id: "inline-comments-open",
+        title: t.commandOpen,
+        icon: "MessageSquareText",
+        keywords: ["comment", "comments", "annotation", "feishu", "评论", "批注", "划词"],
+        context: "agent",
+        onSelect({ agent }) {
+          overlay?.openDrawer(agent.id);
+        },
+      }),
+    );
 
     const resolveFallbackAgentId = (): string | null => {
       try {
@@ -135,67 +216,7 @@ export default function contribute(client: PluginClientContext) {
     };
 
     overlay = installInlineCommentOverlay({
-      async loadComments(mainAgentId) {
-        const res = await client.rpc(commentsList, { mainAgentId });
-        return res.comments;
-      },
-      async getThread(commentId, mathColor) {
-        return client.rpc(commentsGetThread, { commentId, ...(mathColor ? { mathColor } : {}) });
-      },
-      async createComment(mainAgentId, anchor, comment) {
-        const res = await client.rpc(commentsCreate, { mainAgentId, anchor, comment });
-        return res.comment;
-      },
-      async replyComment(commentId, text) {
-        await client.rpc(commentsReply, { commentId, text });
-      },
-      async forkComment(commentId) {
-        return client.rpc(commentsFork, { commentId });
-      },
-      async openAgent(agentId, workspaceId) {
-        // 1. Try Paseo 0.20+ workspaceLayout API (opens/focuses the agent tab directly in-app)
-        try {
-          const layout = (
-            client as unknown as {
-              workspaceLayout?: (id: string) => {
-                open?: (
-                  target: { panelId: string; params?: Record<string, string> },
-                  opts?: { intent?: "reveal" | "background" | "new" },
-                ) => unknown;
-              };
-            }
-          ).workspaceLayout?.(workspaceId);
-          if (layout && typeof layout.open === "function") {
-            layout.open({ panelId: "paseo/agent", params: { agentId } }, { intent: "reveal" });
-            return true;
-          }
-        } catch {
-          // Fall through to deep link / DOM click fallback
-        }
-        // 2. Try Paseo deep link
-        try {
-          await openExternalUrl(`paseo://agent/${agentId}`);
-          return true;
-        } catch {
-          return false;
-        }
-      },
-      async setResolved(commentId, resolved) {
-        const res = await client.rpc(commentsSetResolved, { commentId, resolved });
-        return res.comment;
-      },
-      async deleteComment(commentId) {
-        await client.rpc(commentsDelete, { commentId });
-      },
-      async cancelComment(commentId) {
-        await client.rpc(commentsCancel, { commentId });
-      },
-      subscribeChanges(listener) {
-        changeListeners.add(listener);
-        return () => {
-          changeListeners.delete(listener);
-        };
-      },
+      ...sharedBridge,
       resolveFallbackAgentId,
       isKnownAgentId: (id) => knownAgents.has(id),
     });

@@ -1,0 +1,37 @@
+{
+  "name": "paseo-inline-comments",
+  "version": "0.1.0",
+  "description": "Feishu-style inline comments for Paseo: highlight any sentence, leave a comment, hover the underline to expand an in-place sidebar where the model replies as the author with full prior context, or fork into a sidebar session.",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/ShengdingHu/paseo-inline-comments.git"
+  },
+  "homepage": "https://github.com/ShengdingHu/paseo-inline-comments",
+  "files": [
+    "paseo-plugin.json",
+    "OVERVIEW.md",
+    "OVERVIEW.*.md",
+    "README.md",
+    "LICENSE",
+    "index.client.ts",
+    "index.client.tsx",
+    "index.server.ts",
+    "index.server.tsx",
+    "client/",
+    "server/",
+    "shared/"
+  ],
+  "scripts": {
+    "typecheck": "tsc --noEmit"
+  },
+  "devDependencies": {
+    "@getpaseo/plugin": "0.20.1",
+    "@tanstack/react-query": "^5.90.11",
+    "@types/react": "~19.2.0",
+    "react": "19.1.0",
+    "react-native": "0.81.5",
+    "typescript": "^5.9.3",
+    "zod": "^4.4.3"
+  }
+}

@@ -1,0 +1,2215 @@
+import { Platform } from "react-native";
+import type {
+  CommentAnchor,
+  CommentMessage,
+  CommentView,
+  RenderedMath,
+} from "../shared/contracts";
+import { renderRichMarkdown } from "./rich-render";
+
+/**
+ * Pure-DOM Feishu-style inline comments overlay for Paseo Web / Desktop.
+ *
+ * - Never opens a separate Paseo page/tab. Everything stays right on top of the current chat:
+ *   1. Select any sentence in a chat message -> compact "💬 评论 C" bar pops up.
+ *   2. Click or press C -> inline comment box appears beside the selection.
+ *   3. Submit -> spawns an independent background author session with prior context,
+ *      draws a subtle amber underline beneath the sentence, and slides out a clean
+ *      Feishu-style right-hand comment drawer on top of the chat (never navigates away).
+ *   4. Close drawer -> only the subtle underline remains under the sentence.
+ *   5. Hover the underlined sentence -> compact preview bar with "展开评论 →" button;
+ *      clicking it (or clicking the underline) opens the right-hand comment drawer to that thread.
+ *   6. Inside the drawer -> model's author reply streams live beneath your comment, and you can
+ *      keep asking follow-ups right there without touching or interrupting the main session.
+ */
+
+// Minimal DOM typings (plugin tsconfig intentionally omits the full DOM lib).
+interface DomRect {
+  readonly left: number;
+  readonly top: number;
+  readonly right: number;
+  readonly bottom: number;
+  readonly width: number;
+  readonly height: number;
+}
+
+interface DomNode {
+  readonly nodeType: number;
+  readonly nodeValue: string | null;
+  readonly parentElement: DomElement | null;
+  readonly childNodes: ArrayLike<DomNode>;
+  readonly textContent: string | null;
+}
+
+interface DomElement extends DomNode {
+  readonly tagName: string;
+  readonly style: Record<string, string>;
+  readonly offsetWidth: number;
+  readonly offsetHeight: number;
+  readonly scrollHeight: number;
+  readonly clientHeight: number;
+  scrollTop: number;
+  innerHTML: string;
+  textContent: string | null;
+  closest(selector: string): DomElement | null;
+  querySelector(selector: string): DomElement | null;
+  querySelectorAll(selector: string): ArrayLike<DomElement>;
+  getBoundingClientRect(): DomRect;
+  getClientRects(): ArrayLike<DomRect>;
+  getAttribute(name: string): string | null;
+  setAttribute(name: string, value: string): void;
+  contains(node: unknown): boolean;
+  appendChild(child: DomElement): void;
+  remove(): void;
+  scrollIntoView(options?: { behavior?: string; block?: string }): void;
+  addEventListener(type: string, listener: (event: DomEvent) => void, capture?: boolean): void;
+  removeEventListener(type: string, listener: (event: DomEvent) => void, capture?: boolean): void;
+}
+
+interface DomTextArea extends DomElement {
+  value: string;
+  placeholder: string;
+  rows: number;
+  disabled: boolean;
+  focus(): void;
+  select(): void;
+}
+
+interface DomRange {
+  setStart(node: DomNode, offset: number): void;
+  setEnd(node: DomNode, offset: number): void;
+  getBoundingClientRect(): DomRect;
+  getClientRects(): ArrayLike<DomRect>;
+  cloneRange(): DomRange;
+}
+
+interface DomSelection {
+  readonly isCollapsed: boolean;
+  readonly rangeCount: number;
+  readonly anchorNode: DomNode | null;
+  readonly focusNode: DomNode | null;
+  getRangeAt(index: number): DomRange;
+  toString(): string;
+  removeAllRanges(): void;
+}
+
+interface DomEvent {
+  readonly target: unknown;
+  readonly button?: number;
+  readonly clientX?: number;
+  readonly clientY?: number;
+  readonly key?: string;
+  readonly shiftKey?: boolean;
+  readonly ctrlKey?: boolean;
+  readonly metaKey?: boolean;
+  readonly altKey?: boolean;
+  readonly isComposing?: boolean;
+  preventDefault(): void;
+  stopPropagation(): void;
+}
+
+interface DomMutationObserver {
+  observe(target: DomNode, options: { childList?: boolean; subtree?: boolean; characterData?: boolean }): void;
+  disconnect(): void;
+}
+
+interface DomDocument {
+  readonly body: DomElement;
+  readonly activeElement: unknown;
+  createElement(tag: string): DomElement;
+  createRange(): DomRange;
+  getSelection(): DomSelection | null;
+  querySelector(selector: string): DomElement | null;
+  querySelectorAll(selector: string): ArrayLike<DomElement>;
+  addEventListener(type: string, listener: (event: DomEvent) => void, capture?: boolean): void;
+  removeEventListener(type: string, listener: (event: DomEvent) => void, capture?: boolean): void;
+}
+
+interface DomWindow {
+  readonly innerWidth: number;
+  readonly innerHeight: number;
+  readonly location?: { readonly href?: string; readonly pathname?: string };
+  getComputedStyle?(el: DomElement): { readonly position: string; readonly zIndex: string };
+  requestAnimationFrame(callback: () => void): number;
+  cancelAnimationFrame(handle: number): void;
+  addEventListener(type: string, listener: () => void, capture?: boolean): void;
+  removeEventListener(type: string, listener: () => void, capture?: boolean): void;
+}
+
+declare const document: DomDocument;
+declare const window: DomWindow;
+declare const MutationObserver: new (callback: () => void) => DomMutationObserver;
+
+const MESSAGE_SELECTOR = '[data-testid="assistant-message"], [data-testid="user-message"]';
+const AGENT_TAB_SELECTOR = '[data-testid^="workspace-tab-agent_"][aria-selected="true"]';
+const AGENT_TAB_PREFIX = "workspace-tab-agent_";
+const COMPOSER_SELECTOR = "[data-composer-input]";
+const UI_ROOT_ATTR = "data-paseo-inline-comments-ui";
+const EXCLUDED_SELECTION_SELECTOR =
+  `[${UI_ROOT_ATTR}], [data-composer-input], [role="tablist"], [role="navigation"], [role="dialog"], nav, aside, textarea, input, select, button`;
+const UUID_RE = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi;
+const GAP = 8;
+
+export interface CommentThreadPayload {
+  comment: CommentView;
+  messages: CommentMessage[];
+  running: boolean;
+  mathAssets: Record<string, RenderedMath>;
+}
+
+export interface WebCommentBridge {
+  loadComments(mainAgentId: string): Promise<CommentView[]>;
+  getThread(commentId: string): Promise<CommentThreadPayload>;
+  createComment(mainAgentId: string, anchor: CommentAnchor, comment: string): Promise<CommentView>;
+  replyComment(commentId: string, text: string): Promise<void>;
+  forkComment(commentId: string): Promise<{ agentId: string; workspaceId: string; created: boolean }>;
+  setResolved(commentId: string, resolved: boolean): Promise<CommentView>;
+  deleteComment(commentId: string): Promise<void>;
+  cancelComment(commentId: string): Promise<void>;
+  subscribeChanges(listener: (mainAgentId: string) => void): () => void;
+  resolveFallbackAgentId(): string | null;
+  isKnownAgentId(agentId: string): boolean;
+}
+
+export interface InlineCommentOverlayController {
+  openDrawer(mainAgentId?: string, commentId?: string): void;
+  closeDrawer(): void;
+  dispose(): void;
+}
+
+interface PickedSelection {
+  readonly text: string;
+  readonly agentId: string;
+  readonly message: DomElement;
+  readonly range: DomRange;
+  readonly anchor: CommentAnchor;
+}
+
+interface TextSegment {
+  node: DomNode;
+  start: number;
+  end: number;
+}
+
+interface RenderedAnchor {
+  comment: CommentView;
+  message: DomElement;
+  rects: DomRect[];
+  bounds: DomRect;
+}
+
+/* ------------------------------------------------------------------ */
+/* Helpers                                                             */
+/* ------------------------------------------------------------------ */
+
+function isVisible(el: DomElement): boolean {
+  const rects = el.getClientRects();
+  if (!rects || rects.length === 0) return false;
+  const r = el.getBoundingClientRect();
+  return r.width > 0 && r.height > 0;
+}
+
+function isEditable(element: unknown): boolean {
+  const target = element as DomElement | null;
+  if (!target?.tagName) return false;
+  return (
+    /^(INPUT|TEXTAREA|SELECT)$/.test(target.tagName) ||
+    target.closest('[contenteditable=""], [contenteditable="true"]') !== null
+  );
+}
+
+function isInsidePluginUi(target: unknown): boolean {
+  const el = target as DomElement | null;
+  if (!el || typeof el.closest !== "function") return false;
+  return el.closest(`[${UI_ROOT_ATTR}]`) !== null;
+}
+
+function hasVisibleComposerInSubtree(root: DomElement): boolean {
+  const composers = root.querySelectorAll(COMPOSER_SELECTOR);
+  for (let i = 0; i < composers.length; i += 1) {
+    if (isVisible(composers[i])) return true;
+  }
+  return false;
+}
+
+function messageOf(node: DomNode | null): DomElement | null {
+  if (!node) return null;
+  const el = node.nodeType === 1 ? (node as unknown as DomElement) : node.parentElement;
+  if (!el) return null;
+  if (el.closest(EXCLUDED_SELECTION_SELECTOR)) return null;
+
+  const direct = el.closest(MESSAGE_SELECTOR);
+  if (direct) return direct;
+
+  let candidate: DomElement = el;
+  let cur: DomElement | null = el;
+  while (cur && cur !== document.body) {
+    if (hasVisibleComposerInSubtree(cur)) {
+      return candidate;
+    }
+    const r = cur.getBoundingClientRect();
+    if (r.width >= 180 && r.height >= 16 && r.height < window.innerHeight * 0.85) {
+      candidate = cur;
+    }
+    cur = cur.parentElement;
+  }
+  return null;
+}
+
+function agentIdFromUrl(bridge: WebCommentBridge): string | null {
+  const href = window.location?.href ?? "";
+  const matches = href.match(UUID_RE);
+  if (!matches) return null;
+  for (let i = matches.length - 1; i >= 0; i -= 1) {
+    if (bridge.isKnownAgentId(matches[i])) return matches[i];
+  }
+  return matches[matches.length - 1] ?? null;
+}
+
+function agentIdOf(element: DomElement, bridge: WebCommentBridge): string | null {
+  for (let scope = element.parentElement; scope; scope = scope.parentElement) {
+    const tab = scope.querySelector(AGENT_TAB_SELECTOR);
+    if (tab && isVisible(tab)) {
+      const id = tab.getAttribute("data-testid")?.slice(AGENT_TAB_PREFIX.length);
+      if (id) return id;
+    }
+  }
+  const activeTabs = document.querySelectorAll(AGENT_TAB_SELECTOR);
+  for (let i = 0; i < activeTabs.length; i += 1) {
+    const tab = activeTabs[i];
+    if (!isVisible(tab)) continue;
+    const id = tab.getAttribute("data-testid")?.slice(AGENT_TAB_PREFIX.length);
+    if (id) return id;
+  }
+  return agentIdFromUrl(bridge) ?? bridge.resolveFallbackAgentId();
+}
+
+function activeMainAgentIdsOnScreen(bridge: WebCommentBridge): string[] {
+  const ids = new Set<string>();
+  const tabs = document.querySelectorAll(AGENT_TAB_SELECTOR);
+  for (let i = 0; i < tabs.length; i += 1) {
+    const tab = tabs[i];
+    if (!isVisible(tab)) continue;
+    const id = tab.getAttribute("data-testid")?.slice(AGENT_TAB_PREFIX.length);
+    if (id) ids.add(id);
+  }
+  if (ids.size === 0) {
+    const fallback = agentIdFromUrl(bridge) ?? bridge.resolveFallbackAgentId();
+    if (fallback) ids.add(fallback);
+  }
+  return [...ids];
+}
+
+function findChatPaneRect(
+  agentId: string | null,
+  commentId: string | null,
+  anchors: RenderedAnchor[],
+  bridge: WebCommentBridge,
+): DomRect | null {
+  // 1. Prefer the exact chat pane containing the active comment's anchor element
+  if (commentId) {
+    const hit = anchors.find((item) => item.comment.id === commentId);
+    if (hit) {
+      let cur: DomElement | null = hit.message;
+      while (cur && cur !== document.body) {
+        if (hasVisibleComposerInSubtree(cur)) {
+          const r = cur.getBoundingClientRect();
+          if (r.width >= 260 && r.height >= 260) return r;
+        }
+        cur = cur.parentElement;
+      }
+    }
+  }
+
+  // 2. Otherwise match the visible chat pane owning `agentId`
+  const panes = visibleChatPaneRoots();
+  if (agentId) {
+    for (const pane of panes) {
+      if (agentIdOf(pane, bridge) === agentId) {
+        return pane.getBoundingClientRect();
+      }
+    }
+  }
+  return panes[0]?.getBoundingClientRect() ?? null;
+}
+
+function visibleChatPaneRoots(): DomElement[] {
+  const composers = document.querySelectorAll(COMPOSER_SELECTOR);
+  const panes: DomElement[] = [];
+  for (let i = 0; i < composers.length; i += 1) {
+    const comp = composers[i];
+    if (!isVisible(comp)) continue;
+    const compRect = comp.getBoundingClientRect();
+    let cur = comp.parentElement;
+    let best: DomElement | null = null;
+    while (cur && cur !== document.body) {
+      const r = cur.getBoundingClientRect();
+      // Stop climbing as soon as a container widens much beyond the chat column (e.g. split view wrapper)
+      if (best && r.width > compRect.width + 160) break;
+      if (r.height >= 300 && r.width >= 260) {
+        best = cur;
+      }
+      cur = cur.parentElement;
+    }
+    if (best && !panes.includes(best)) panes.push(best);
+  }
+  return panes;
+}
+
+function collectTextSegments(root: DomElement): { fullText: string; segments: TextSegment[] } {
+  const segments: TextSegment[] = [];
+  let fullText = "";
+
+  const walk = (node: DomNode) => {
+    if (node.nodeType === 3) {
+      const val = node.nodeValue ?? "";
+      if (val.length > 0) {
+        const start = fullText.length;
+        fullText += val;
+        segments.push({ node, start, end: fullText.length });
+      }
+      return;
+    }
+    if (node.nodeType === 1) {
+      const el = node as DomElement;
+      const tag = el.tagName;
+      if (tag === "SCRIPT" || tag === "STYLE" || tag === "NOSCRIPT") return;
+      if (el.getAttribute(UI_ROOT_ATTR) !== null) return;
+      if (el.getAttribute("data-composer-input") !== null) return;
+      if (tag === "TEXTAREA" || tag === "INPUT") return;
+      const children = el.childNodes;
+      for (let i = 0; i < children.length; i += 1) {
+        walk(children[i]);
+      }
+    }
+  };
+
+  walk(root);
+  return { fullText, segments };
+}
+
+function normalizeWhitespaceWithMap(raw: string): { norm: string; toRaw: number[] } {
+  let norm = "";
+  const toRaw: number[] = [];
+  let inSpace = false;
+  for (let i = 0; i < raw.length; i += 1) {
+    const ch = raw[i];
+    if (/\s/.test(ch)) {
+      if (norm.length > 0 && !inSpace) {
+        norm += " ";
+        toRaw.push(i);
+        inSpace = true;
+      }
+    } else {
+      norm += ch;
+      toRaw.push(i);
+      inSpace = false;
+    }
+  }
+  while (norm.endsWith(" ")) {
+    norm = norm.slice(0, -1);
+    toRaw.pop();
+  }
+  return { norm, toRaw };
+}
+
+function buildRangeFromRawOffsets(
+  segments: TextSegment[],
+  rawStart: number,
+  rawEnd: number,
+): DomRange | null {
+  let startNode: DomNode | null = null;
+  let startOffset = 0;
+  let endNode: DomNode | null = null;
+  let endOffset = 0;
+
+  for (const seg of segments) {
+    if (!startNode && rawStart >= seg.start && rawStart < seg.end) {
+      startNode = seg.node;
+      startOffset = rawStart - seg.start;
+    }
+    if (rawEnd > seg.start && rawEnd <= seg.end) {
+      endNode = seg.node;
+      endOffset = rawEnd - seg.start;
+      break;
+    }
+  }
+  if (!startNode || !endNode) return null;
+  try {
+    const range = document.createRange();
+    range.setStart(startNode, startOffset);
+    range.setEnd(endNode, endOffset);
+    return range;
+  } catch {
+    return null;
+  }
+}
+
+function findAnchorRangeInMessage(
+  message: DomElement,
+  anchor: CommentAnchor,
+): DomRange | null {
+  const { fullText, segments } = collectTextSegments(message);
+  if (!fullText) return null;
+
+  const target = anchor.selectedText;
+  const exactHits: number[] = [];
+  let idx = fullText.indexOf(target);
+  while (idx !== -1) {
+    exactHits.push(idx);
+    idx = fullText.indexOf(target, idx + 1);
+  }
+  if (exactHits.length > 0) {
+    let bestIdx = exactHits[0];
+    let bestScore = -1;
+    for (const hit of exactHits) {
+      let score = 0;
+      if (anchor.prefix) {
+        const before = fullText.slice(Math.max(0, hit - anchor.prefix.length - 8), hit);
+        if (before.endsWith(anchor.prefix)) score += 3;
+        else if (before.includes(anchor.prefix.slice(-16))) score += 1;
+      }
+      if (anchor.suffix) {
+        const after = fullText.slice(hit + target.length, hit + target.length + anchor.suffix.length + 8);
+        if (after.startsWith(anchor.suffix)) score += 3;
+        else if (after.includes(anchor.suffix.slice(0, 16))) score += 1;
+      }
+      if (score > bestScore) {
+        bestScore = score;
+        bestIdx = hit;
+      }
+    }
+    return buildRangeFromRawOffsets(segments, bestIdx, bestIdx + target.length);
+  }
+
+  const { norm, toRaw } = normalizeWhitespaceWithMap(fullText);
+  const normNeedle = anchor.selectedText.replace(/\s+/g, " ").trim();
+  if (!normNeedle) return null;
+  const normIdx = norm.indexOf(normNeedle);
+  if (normIdx < 0) return null;
+  const rawStart = toRaw[normIdx];
+  const lastNormIdx = normIdx + normNeedle.length - 1;
+  const rawEnd = (toRaw[lastNormIdx] ?? rawStart) + 1;
+  return buildRangeFromRawOffsets(segments, rawStart, rawEnd);
+}
+
+function computeAnchorFromSelection(message: DomElement, selectedText: string): CommentAnchor {
+  const { fullText } = collectTextSegments(message);
+  const idx = fullText.indexOf(selectedText);
+  const prefix = idx >= 0 ? fullText.slice(Math.max(0, idx - 40), idx) : "";
+  const suffix = idx >= 0 ? fullText.slice(idx + selectedText.length, idx + selectedText.length + 40) : "";
+  const messageFingerprint = fullText.replace(/\s+/g, " ").trim().slice(0, 180);
+  return {
+    selectedText: selectedText.slice(0, 2000),
+    prefix: prefix.slice(-120),
+    suffix: suffix.slice(0, 120),
+    messageFingerprint,
+  };
+}
+
+function readSelection(bridge: WebCommentBridge): PickedSelection | null {
+  const selection = document.getSelection();
+  if (!selection || selection.isCollapsed || !selection.rangeCount) return null;
+  const raw = selection.toString();
+  const text = raw.trim();
+  if (!text || text.length < 2) return null;
+  const anchorMsg = messageOf(selection.anchorNode);
+  const focusMsg = messageOf(selection.focusNode);
+  if (!anchorMsg || !focusMsg) return null;
+  const agentId = agentIdOf(anchorMsg, bridge);
+  if (!agentId) return null;
+  const range = selection.getRangeAt(0).cloneRange();
+  return {
+    text,
+    agentId,
+    message: anchorMsg,
+    range,
+    anchor: computeAnchorFromSelection(anchorMsg, text),
+  };
+}
+
+function unionRects(rects: DomRect[]): DomRect {
+  let left = Infinity;
+  let top = Infinity;
+  let right = -Infinity;
+  let bottom = -Infinity;
+  for (const r of rects) {
+    if (r.left < left) left = r.left;
+    if (r.top < top) top = r.top;
+    if (r.right > right) right = r.right;
+    if (r.bottom > bottom) bottom = r.bottom;
+  }
+  return { left, top, right, bottom, width: right - left, height: bottom - top };
+}
+
+function findScrollClipBounds(message: DomElement): DomRect {
+  let cur = message.parentElement;
+  while (cur && cur !== document.body) {
+    const r = cur.getBoundingClientRect();
+    if (r.height > 160 && r.height < window.innerHeight - 20 && r.width > 200) {
+      return r;
+    }
+    cur = cur.parentElement;
+  }
+  return {
+    left: 0,
+    top: 0,
+    right: window.innerWidth,
+    bottom: window.innerHeight,
+    width: window.innerWidth,
+    height: window.innerHeight,
+  };
+}
+
+function truncateText(text: string, max: number): string {
+  const one = text.replace(/\s+/g, " ").trim();
+  return one.length <= max ? one : `${one.slice(0, max)}…`;
+}
+
+function formatRelativeTime(ts: number): string {
+  const diff = Math.max(0, Math.floor((Date.now() - ts) / 1000));
+  if (diff < 60) return "刚刚";
+  if (diff < 3600) return `${Math.floor(diff / 60)} 分钟前`;
+  if (diff < 86400) return `${Math.floor(diff / 3600)} 小时前`;
+  return `${Math.floor(diff / 86400)} 天前`;
+}
+
+let toastEl: DomElement | null = null;
+let toastTimer: ReturnType<typeof setTimeout> | null = null;
+
+function showToast(message: string): void {
+  toastEl?.remove();
+  if (toastTimer !== null) clearTimeout(toastTimer);
+  const el = document.createElement("div");
+  el.setAttribute(UI_ROOT_ATTR, "toast");
+  el.textContent = message;
+  Object.assign(el.style, {
+    position: "fixed",
+    zIndex: "2147483300",
+    left: "50%",
+    top: "52px",
+    transform: "translateX(-50%)",
+    padding: "7px 14px",
+    borderRadius: "999px",
+    border: "1px solid var(--colors-border-accent, rgba(245,158,11,0.45))",
+    background: "var(--colors-popover, #1e1e22)",
+    color: "var(--colors-foreground, #f4f4f5)",
+    boxShadow: "0 8px 24px rgba(0,0,0,0.32)",
+    font: "12.5px/1.4 system-ui, -apple-system, sans-serif",
+    pointerEvents: "none",
+  });
+  document.body.appendChild(el);
+  toastEl = el;
+  toastTimer = setTimeout(() => {
+    el.remove();
+    if (toastEl === el) toastEl = null;
+    toastTimer = null;
+  }, 2400);
+}
+
+/* ------------------------------------------------------------------ */
+/* Main Installer                                                      */
+/* ------------------------------------------------------------------ */
+
+export function installInlineCommentOverlay(
+  bridge: WebCommentBridge,
+): InlineCommentOverlayController {
+  if (Platform.OS !== "web" || typeof document === "undefined") {
+    return {
+      openDrawer: () => {},
+      closeDrawer: () => {},
+      dispose: () => {},
+    };
+  }
+
+  let disposed = false;
+
+  // Cache of comments per mainAgentId
+  const commentsByAgent = new Map<string, CommentView[]>();
+  const inflightFetches = new Set<string>();
+
+  // Overlay layer for underlines (never mutates React DOM)
+  const overlayLayer = document.createElement("div");
+  overlayLayer.setAttribute(UI_ROOT_ATTR, "overlay");
+  Object.assign(overlayLayer.style, {
+    position: "fixed",
+    inset: "0",
+    pointerEvents: "none",
+    zIndex: "2147482000",
+    overflow: "hidden",
+  });
+  document.body.appendChild(overlayLayer);
+
+  // Floating UI handles
+  let selectionBar: DomElement | null = null;
+  let activeSelection: PickedSelection | null = null;
+  let composerCard: DomElement | null = null;
+  let hoverCard: DomElement | null = null;
+  let hoveredCommentId: string | null = null;
+  let hoverHideTimer: ReturnType<typeof setTimeout> | null = null;
+  let flashCommentId: string | null = null;
+  let flashTimer: ReturnType<typeof setTimeout> | null = null;
+  let renderedAnchors: RenderedAnchor[] = [];
+  let layoutFrame: number | null = null;
+
+  // Floating Feishu-style right sidebar drawer state (never opens a separate page!)
+  let drawerEl: DomElement | null = null;
+  let drawerMainAgentId: string | null = null;
+  let drawerCommentId: string | null = null;
+  let drawerFilter: "open" | "resolved" = "open";
+  let drawerThread: CommentThreadPayload | null = null;
+  let drawerLoading = false;
+  let drawerSending = false;
+  let drawerError: string | null = null;
+  let drawerPollTimer: ReturnType<typeof setInterval> | null = null;
+  let drawerDraftValue = "";
+  let lastDrawerRenderSig = "";
+
+  const clearHoverTimer = () => {
+    if (hoverHideTimer !== null) {
+      clearTimeout(hoverHideTimer);
+      hoverHideTimer = null;
+    }
+  };
+
+  const hideSelectionBar = () => {
+    selectionBar?.remove();
+    selectionBar = null;
+    activeSelection = null;
+  };
+
+  const hideComposer = () => {
+    composerCard?.remove();
+    composerCard = null;
+  };
+
+  const hideHoverCard = () => {
+    clearHoverTimer();
+    hoverCard?.remove();
+    hoverCard = null;
+    hoveredCommentId = null;
+  };
+
+  const scheduleHideHoverCard = () => {
+    clearHoverTimer();
+    hoverHideTimer = setTimeout(() => {
+      hideHoverCard();
+    }, 220);
+  };
+
+  const stopDrawerPolling = () => {
+    if (drawerPollTimer !== null) {
+      clearInterval(drawerPollTimer);
+      drawerPollTimer = null;
+    }
+  };
+
+  const closeDrawer = () => {
+    stopDrawerPolling();
+    drawerEl?.remove();
+    drawerEl = null;
+    drawerCommentId = null;
+    drawerThread = null;
+    drawerError = null;
+    drawerDraftValue = "";
+    lastDrawerRenderSig = "";
+    scheduleRelayout();
+  };
+
+  const scrollToAndFlashAnchor = (commentId: string) => {
+    const entry = renderedAnchors.find((item) => item.comment.id === commentId);
+    if (entry) {
+      try {
+        entry.message.scrollIntoView({ behavior: "smooth", block: "center" });
+      } catch {
+        // ignore
+      }
+    }
+    flashCommentId = commentId;
+    if (flashTimer !== null) clearTimeout(flashTimer);
+    scheduleRelayout();
+    flashTimer = setTimeout(() => {
+      flashCommentId = null;
+      flashTimer = null;
+      scheduleRelayout();
+    }, 1500);
+  };
+
+  /* ---------------- Data Loading ---------------- */
+
+  const drawerRenderSignature = (
+    allComments: CommentView[],
+    activeComment: CommentView | null,
+    msgs: CommentMessage[],
+    isRunning: boolean,
+  ): string => {
+    const mathCount =
+      drawerThread && activeComment && drawerThread.comment.id === activeComment.id
+        ? Object.keys(drawerThread.mathAssets).length
+        : 0;
+    return JSON.stringify([
+      allComments.map((c) => `${c.id}:${c.forkedAgentId ?? ""}`),
+      activeComment?.id ?? null,
+      msgs.map((m) => `${m.key}:${m.role}:${m.text.length}`),
+      isRunning,
+      drawerLoading,
+      drawerSending,
+      drawerError,
+      mathCount,
+    ]);
+  };
+
+  const fetchForAgent = (agentId: string, force = false) => {
+    if (disposed || !agentId) return;
+    if (!force && inflightFetches.has(agentId)) return;
+    inflightFetches.add(agentId);
+    void bridge
+      .loadComments(agentId)
+      .then((list) => {
+        if (disposed) return;
+        commentsByAgent.set(agentId, list);
+        scheduleRelayout();
+        if (drawerEl && drawerMainAgentId === agentId) {
+          // Only re-render if list membership or active metadata actually changed
+          renderDrawer({ skipIfUnchanged: true });
+        }
+      })
+      .catch(() => {
+        // Retry on next trigger
+      })
+      .finally(() => {
+        inflightFetches.delete(agentId);
+      });
+  };
+
+  const syncVisibleAgents = (force = false) => {
+    const ids = activeMainAgentIdsOnScreen(bridge);
+    for (const id of ids) {
+      if (force || !commentsByAgent.has(id)) {
+        fetchForAgent(id, force);
+      }
+    }
+  };
+
+  /* ---------------- Floating Feishu-Style Comment Drawer ---------------- */
+
+  const loadDrawerThread = async (commentId: string, silent = false) => {
+    if (disposed || drawerCommentId !== commentId) return;
+    if (!silent) {
+      drawerLoading = true;
+      drawerError = null;
+      renderDrawer();
+    }
+    try {
+      const payload = await bridge.getThread(commentId);
+      if (disposed || drawerCommentId !== commentId) return;
+      const prevMsgCount =
+        drawerThread && drawerThread.comment.id === commentId
+          ? drawerThread.messages.length
+          : 0;
+      const hadNewContent =
+        payload.messages.length !== prevMsgCount ||
+        payload.running !== Boolean(drawerThread?.running);
+      drawerThread = payload;
+      drawerLoading = false;
+      drawerError = null;
+      // Keep list cache in sync
+      const list = commentsByAgent.get(payload.comment.mainAgentId) ?? [];
+      const exists = list.some((c) => c.id === payload.comment.id);
+      const nextList = exists
+        ? list.map((c) => (c.id === payload.comment.id ? payload.comment : c))
+        : [...list, payload.comment];
+      commentsByAgent.set(payload.comment.mainAgentId, nextList);
+      scheduleRelayout();
+      // Preserve user's scroll position when reading long replies; only stick to bottom if already near bottom
+      renderDrawer({
+        scrollMode: !silent ? "keep" : hadNewContent ? "follow-bottom" : "keep",
+        skipIfUnchanged: silent,
+      });
+
+      // Poll fast while the independent background author session is streaming/thinking
+      if (payload.running) {
+        if (drawerPollTimer === null) {
+          drawerPollTimer = setInterval(() => {
+            if (drawerCommentId) void loadDrawerThread(drawerCommentId, true);
+          }, 1200);
+        }
+      } else {
+        stopDrawerPolling();
+      }
+    } catch (err) {
+      if (disposed || drawerCommentId !== commentId) return;
+      drawerLoading = false;
+      drawerError = err instanceof Error ? err.message : "加载评论失败";
+      renderDrawer();
+    }
+  };
+
+  const positionDrawer = () => {
+    if (!drawerEl) return;
+    const margin = 12;
+    const desiredWidth = 370;
+    const maxW = Math.max(280, window.innerWidth - margin * 2);
+    const width = Math.min(desiredWidth, maxW);
+    const pane = findChatPaneRect(drawerMainAgentId, drawerCommentId, renderedAnchors, bridge);
+    const anchorEntry = drawerCommentId
+      ? renderedAnchors.find((item) => item.comment.id === drawerCommentId) ?? null
+      : null;
+
+    let left: number;
+    if (pane) {
+      const spaceRight = window.innerWidth - pane.right - margin;
+      if (spaceRight >= 280) {
+        const fitWidth = Math.min(desiredWidth, Math.max(280, Math.floor(spaceRight - 8)));
+        drawerEl.style.width = `${fitWidth}px`;
+        left = Math.round(pane.right + 8);
+      } else {
+        drawerEl.style.width = `${width}px`;
+        left = Math.max(margin, Math.round(pane.right - width - 12));
+      }
+    } else {
+      drawerEl.style.width = `${width}px`;
+      left = Math.max(margin, window.innerWidth - width - margin);
+    }
+
+    const maxH = Math.min(640, window.innerHeight - margin * 2);
+    drawerEl.style.maxHeight = `${maxH}px`;
+    const actualH = drawerEl.offsetHeight || 260;
+
+    // Align vertically near the annotated sentence (like Feishu Docs), clamped inside viewport
+    let top = pane ? Math.max(margin, Math.round(pane.top + 16)) : margin + 24;
+    if (anchorEntry) {
+      top = Math.round(anchorEntry.bounds.top - 12);
+    }
+    top = Math.max(margin, Math.min(top, window.innerHeight - actualH - margin));
+
+    drawerEl.style.left = `${left}px`;
+    drawerEl.style.right = "auto";
+    drawerEl.style.top = `${top}px`;
+    drawerEl.style.bottom = "auto";
+  };
+
+  const openDrawer = (mainAgentId?: string, commentId?: string) => {
+    hideHoverCard();
+    hideSelectionBar();
+
+    const resolvedAgentId =
+      mainAgentId ||
+      activeMainAgentIdsOnScreen(bridge)[0] ||
+      bridge.resolveFallbackAgentId();
+    if (!resolvedAgentId) return;
+
+    drawerMainAgentId = resolvedAgentId;
+    const list = commentsByAgent.get(resolvedAgentId) ?? [];
+    if (commentId) {
+      const target = list.find((c) => c.id === commentId);
+      if (target?.status === "resolved") drawerFilter = "resolved";
+      else drawerFilter = "open";
+      drawerCommentId = commentId;
+    } else if (!drawerCommentId || !list.some((c) => c.id === drawerCommentId)) {
+      const firstOpen = list.find((c) => c.status === "open") ?? list[0] ?? null;
+      drawerCommentId = firstOpen?.id ?? null;
+    }
+
+    if (!drawerEl) {
+      const panel = document.createElement("div");
+      panel.setAttribute(UI_ROOT_ATTR, "drawer");
+      Object.assign(panel.style, {
+        position: "fixed",
+        top: "24px",
+        left: "12px",
+        width: "370px",
+        maxWidth: "calc(100vw - 24px)",
+        maxHeight: "min(640px, calc(100vh - 24px))",
+        zIndex: "2147483150",
+        display: "flex",
+        flexDirection: "column",
+        borderRadius: "12px",
+        border: "1px solid var(--colors-border-accent, rgba(245, 158, 11, 0.3))",
+        background: "var(--colors-popover, #18181b)",
+        color: "var(--colors-foreground, #f4f4f5)",
+        boxShadow: "0 12px 36px rgba(0, 0, 0, 0.42)",
+        font: "13px/1.5 system-ui, -apple-system, sans-serif",
+        overflow: "hidden",
+      });
+      panel.addEventListener("mousedown", (e) => e.stopPropagation());
+      panel.addEventListener("mouseup", (e) => e.stopPropagation());
+      panel.addEventListener("click", (e) => {
+        e.stopPropagation();
+        const el = e.target as DomElement | null;
+        const link = el && typeof el.closest === "function" ? el.closest("[data-copy-path]") : null;
+        const copyPath = link?.getAttribute("data-copy-path");
+        if (copyPath) {
+          const nav = (globalThis as { navigator?: { clipboard?: { writeText?(t: string): Promise<void> } } }).navigator;
+          if (nav?.clipboard?.writeText) {
+            void nav.clipboard.writeText(copyPath).then(() => showToast("已复制文件路径")).catch(() => {});
+          }
+        }
+      });
+      document.body.appendChild(panel);
+      drawerEl = panel;
+    }
+
+    renderDrawer();
+    positionDrawer();
+    fetchForAgent(resolvedAgentId, true);
+    if (drawerCommentId) {
+      void loadDrawerThread(drawerCommentId);
+    }
+    scheduleRelayout();
+  };
+
+  const renderDrawer = (options?: {
+    scrollMode?: "keep" | "follow-bottom" | "bottom";
+    skipIfUnchanged?: boolean;
+  }) => {
+    if (!drawerEl || !drawerMainAgentId) return;
+
+    const scrollMode = options?.scrollMode ?? "keep";
+    const skipIfUnchanged = options?.skipIfUnchanged ?? false;
+
+    const existingInput = drawerEl.querySelector("textarea") as unknown as DomTextArea | null;
+    const hadFocus = existingInput && document.activeElement === existingInput;
+    if (existingInput) drawerDraftValue = existingInput.value;
+
+    const existingBody = drawerEl.querySelector('[data-drawer-body="1"]');
+    const prevScrollTop = existingBody ? existingBody.scrollTop : 0;
+    const wasAtBottom = existingBody
+      ? existingBody.scrollHeight - existingBody.scrollTop - existingBody.clientHeight <= 36
+      : true;
+
+    const allComments = commentsByAgent.get(drawerMainAgentId) ?? [];
+    const visibleList = allComments;
+
+    if (drawerCommentId && !allComments.some((c) => c.id === drawerCommentId)) {
+      drawerCommentId = visibleList[0]?.id ?? null;
+      drawerThread = null;
+    }
+    if (!drawerCommentId && visibleList.length > 0) {
+      drawerCommentId = visibleList[0].id;
+      void loadDrawerThread(drawerCommentId);
+    }
+
+    const activeComment =
+      (drawerThread && drawerThread.comment.id === drawerCommentId
+        ? drawerThread.comment
+        : allComments.find((c) => c.id === drawerCommentId)) ?? null;
+
+    const msgs = activeComment
+      ? drawerThread && drawerThread.comment.id === activeComment.id
+        ? drawerThread.messages
+        : [{ key: "init", role: "user" as const, text: activeComment.initialComment }]
+      : [];
+    const isRunning = activeComment
+      ? drawerThread && drawerThread.comment.id === activeComment.id
+        ? drawerThread.running
+        : activeComment.runtimeStatus === "running"
+      : false;
+
+    const sig = drawerRenderSignature(allComments, activeComment, msgs, isRunning);
+    if (skipIfUnchanged && sig === lastDrawerRenderSig) {
+      return;
+    }
+    lastDrawerRenderSig = sig;
+
+    drawerEl.innerHTML = "";
+
+    const makeIconBtn = (
+      label: string,
+      title: string,
+      onClick: () => void,
+      hoverColor?: string,
+    ): DomElement => {
+      const btn = document.createElement("div");
+      btn.setAttribute("role", "button");
+      btn.setAttribute("title", title);
+      btn.textContent = label;
+      Object.assign(btn.style, {
+        width: "22px",
+        height: "22px",
+        display: "flex",
+        alignItems: "center",
+        justifyContent: "center",
+        borderRadius: "5px",
+        cursor: "pointer",
+        color: "var(--colors-foreground-muted, #a1a1aa)",
+        fontSize: "12px",
+        flexShrink: "0",
+        userSelect: "none",
+      });
+      btn.addEventListener("mouseenter", () => {
+        btn.style.background = "rgba(255,255,255,0.08)";
+        if (hoverColor) btn.style.color = hoverColor;
+      });
+      btn.addEventListener("mouseleave", () => {
+        btn.style.background = "transparent";
+        btn.style.color = "var(--colors-foreground-muted, #a1a1aa)";
+      });
+      btn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        onClick();
+      });
+      return btn;
+    };
+
+    // Empty state
+    if (!activeComment) {
+      const emptyHeader = document.createElement("div");
+      Object.assign(emptyHeader.style, {
+        display: "flex",
+        alignItems: "center",
+        justifyContent: "space-between",
+        padding: "10px 12px",
+        borderBottom: "1px solid var(--colors-border, rgba(255,255,255,0.08))",
+      });
+      const titleEl = document.createElement("span");
+      titleEl.textContent = "划词评论";
+      Object.assign(titleEl.style, { fontSize: "12.5px", fontWeight: "600" });
+      emptyHeader.appendChild(titleEl);
+      emptyHeader.appendChild(makeIconBtn("✕", "关闭", closeDrawer));
+      drawerEl.appendChild(emptyHeader);
+
+      const empty = document.createElement("div");
+      Object.assign(empty.style, {
+        padding: "20px 14px",
+        fontSize: "12.5px",
+        lineHeight: "1.6",
+        color: "var(--colors-foreground-muted, #a1a1aa)",
+      });
+      empty.textContent = "在左侧对话中选中任意一句话，点击「💬 评论」（或按 C 键）即可发起评论。";
+      drawerEl.appendChild(empty);
+      positionDrawer();
+      return;
+    }
+
+    // 1. Single compact top bar: quoted sentence + minimal inline actions
+    const topBar = document.createElement("div");
+    Object.assign(topBar.style, {
+      display: "flex",
+      alignItems: "flex-start",
+      justifyContent: "space-between",
+      gap: "8px",
+      padding: "10px 10px 9px 12px",
+      borderBottom: "1px solid var(--colors-border, rgba(255,255,255,0.08))",
+      background: "var(--colors-surface1, rgba(255,255,255,0.025))",
+      flexShrink: "0",
+    });
+
+    const quoteLine = document.createElement("div");
+    quoteLine.textContent = `“${truncateText(activeComment.anchor.selectedText, 100)}”`;
+    quoteLine.setAttribute("title", "点击定位原文");
+    Object.assign(quoteLine.style, {
+      flex: "1",
+      minWidth: "0",
+      borderLeft: "2.5px solid #f59e0b",
+      paddingLeft: "8px",
+      fontSize: "12.5px",
+      lineHeight: "1.45",
+      color: "var(--colors-foreground-muted, #d4d4d8)",
+      cursor: "pointer",
+      wordBreak: "break-word",
+    });
+    quoteLine.addEventListener("click", () => scrollToAndFlashAnchor(activeComment.id));
+    topBar.appendChild(quoteLine);
+
+    const actions = document.createElement("div");
+    Object.assign(actions.style, {
+      display: "flex",
+      alignItems: "center",
+      gap: "2px",
+      flexShrink: "0",
+    });
+
+    // Subtle pager only when multiple comments exist (takes zero extra rows)
+    const activeIdx = visibleList.findIndex((c) => c.id === activeComment.id);
+    if (visibleList.length > 1 && activeIdx >= 0) {
+      const switchTo = (nextIdx: number) => {
+        const target = visibleList[(nextIdx + visibleList.length) % visibleList.length];
+        if (!target) return;
+        drawerCommentId = target.id;
+        drawerThread = null;
+        renderDrawer();
+        void loadDrawerThread(target.id);
+        scrollToAndFlashAnchor(target.id);
+      };
+      actions.appendChild(makeIconBtn("‹", "上一条评论", () => switchTo(activeIdx - 1)));
+      const idxLabel = document.createElement("span");
+      idxLabel.textContent = `${activeIdx + 1}/${visibleList.length}`;
+      Object.assign(idxLabel.style, {
+        fontSize: "11px",
+        color: "var(--colors-foreground-muted, #a1a1aa)",
+        padding: "0 2px",
+        userSelect: "none",
+      });
+      actions.appendChild(idxLabel);
+      actions.appendChild(makeIconBtn("›", "下一条评论", () => switchTo(activeIdx + 1)));
+    }
+
+    // Fork button: promote this comment into a real visible sidebar session under the main session
+    let forking = false;
+    actions.appendChild(
+      makeIconBtn(
+        "⑂",
+        activeComment.forkedAgentId
+          ? "已在侧边栏展开为 Fork 会话（点击再次定位/打开）"
+          : "展开为独立 Fork 会话（显示在左侧边栏）",
+        () => {
+          if (forking) return;
+          forking = true;
+          void bridge
+            .forkComment(activeComment.id)
+            .then((res) => {
+              forking = false;
+              const ownerId = activeComment.mainAgentId;
+              const list = commentsByAgent.get(ownerId) ?? [];
+              commentsByAgent.set(
+                ownerId,
+                list.map((c) =>
+                  c.id === activeComment.id ? { ...c, forkedAgentId: res.agentId } : c,
+                ),
+              );
+              if (drawerThread?.comment.id === activeComment.id) {
+                drawerThread = {
+                  ...drawerThread,
+                  comment: { ...drawerThread.comment, forkedAgentId: res.agentId },
+                };
+              }
+              showToast(
+                res.created
+                  ? "已在侧边栏创建 Fork 会话"
+                  : "该评论已有对应的 Fork 会话（见左侧边栏）",
+              );
+              renderDrawer();
+            })
+            .catch((err) => {
+              forking = false;
+              drawerError = err instanceof Error ? err.message : "创建 Fork 会话失败";
+              renderDrawer();
+            });
+        },
+        "#60a5fa",
+      ),
+    );
+
+    // Confirm button: closes the floating card while keeping the underline permanently
+    actions.appendChild(
+      makeIconBtn("✓", "确认收起（保留划线）", closeDrawer, "#22c55e"),
+    );
+
+    // Delete button: permanently removes this comment and its underline
+    actions.appendChild(
+      makeIconBtn(
+        "⌫",
+        "删除评论",
+        () => {
+          const deletingId = activeComment.id;
+          const ownerId = activeComment.mainAgentId;
+          void bridge
+            .deleteComment(deletingId)
+            .then(() => {
+              const list = (commentsByAgent.get(ownerId) ?? []).filter((c) => c.id !== deletingId);
+              commentsByAgent.set(ownerId, list);
+              scheduleRelayout();
+              closeDrawer();
+            })
+            .catch(() => {});
+        },
+        "#ef4444",
+      ),
+    );
+    topBar.appendChild(actions);
+    drawerEl.appendChild(topBar);
+
+    // 2. Threaded messages (user comment + author reply + follow-ups)
+    const body = document.createElement("div");
+    body.setAttribute("data-drawer-body", "1");
+    Object.assign(body.style, {
+      flex: "1 1 auto",
+      minHeight: "60px",
+      overflowY: "auto",
+      padding: "11px 12px",
+      display: "flex",
+      flexDirection: "column",
+      gap: "10px",
+    });
+
+    msgs.forEach((msg) => {
+      const isAuthor = msg.role === "assistant";
+      const isErr = msg.role === "error";
+      const row = document.createElement("div");
+      Object.assign(row.style, {
+        display: "flex",
+        flexDirection: "column",
+        gap: "3px",
+        paddingLeft: isAuthor ? "10px" : "0",
+        borderLeft: isAuthor ? "2px solid rgba(245, 158, 11, 0.45)" : "none",
+      });
+
+      const badge = document.createElement("div");
+      badge.textContent = isErr ? "出错" : isAuthor ? "作者" : "我";
+      Object.assign(badge.style, {
+        fontSize: "11px",
+        fontWeight: "600",
+        color: isErr ? "#ef4444" : isAuthor ? "#f59e0b" : "var(--colors-foreground-muted, #a1a1aa)",
+      });
+      row.appendChild(badge);
+
+      const content = document.createElement("div");
+      Object.assign(content.style, {
+        fontSize: "13px",
+        lineHeight: "1.55",
+        color: isErr ? "#ef4444" : "var(--colors-foreground, #f4f4f5)",
+        wordBreak: "break-word",
+        userSelect: "text",
+      });
+      if (isAuthor) {
+        const mathAssets =
+          drawerThread && drawerThread.comment.id === activeComment.id
+            ? drawerThread.mathAssets
+            : {};
+        content.innerHTML = renderRichMarkdown(msg.text, mathAssets);
+      } else {
+        content.textContent = msg.text;
+        content.style.whiteSpace = "pre-wrap";
+      }
+      row.appendChild(content);
+      body.appendChild(row);
+    });
+
+    if (isRunning) {
+      const thinking = document.createElement("div");
+      thinking.textContent = "作者回复中…";
+      Object.assign(thinking.style, {
+        fontSize: "12px",
+        color: "#f59e0b",
+        paddingLeft: "10px",
+      });
+      body.appendChild(thinking);
+    } else if (drawerLoading && msgs.length <= 1) {
+      const loadingEl = document.createElement("div");
+      loadingEl.textContent = "加载中…";
+      Object.assign(loadingEl.style, {
+        fontSize: "12px",
+        color: "var(--colors-foreground-muted, #a1a1aa)",
+      });
+      body.appendChild(loadingEl);
+    }
+
+    if (drawerError) {
+      const errEl = document.createElement("div");
+      errEl.textContent = drawerError;
+      Object.assign(errEl.style, { fontSize: "12px", color: "#ef4444" });
+      body.appendChild(errEl);
+    }
+
+    drawerEl.appendChild(body);
+    if (scrollMode === "bottom" || (scrollMode === "follow-bottom" && wasAtBottom)) {
+      body.scrollTop = body.scrollHeight;
+    } else if (existingBody) {
+      body.scrollTop = prevScrollTop;
+    }
+
+    // 3. Compact follow-up input row
+    const footer = document.createElement("div");
+    Object.assign(footer.style, {
+      padding: "8px 10px",
+      borderTop: "1px solid var(--colors-border, rgba(255,255,255,0.08))",
+      display: "flex",
+      alignItems: "flex-end",
+      gap: "6px",
+      flexShrink: "0",
+    });
+
+    const textarea = document.createElement("textarea") as unknown as DomTextArea;
+    textarea.rows = 1;
+    textarea.value = drawerDraftValue;
+    textarea.placeholder = "继续追问… (Enter 发送)";
+    Object.assign(textarea.style, {
+      flex: "1",
+      minWidth: "0",
+      boxSizing: "border-box",
+      resize: "none",
+      minHeight: "34px",
+      maxHeight: "100px",
+      padding: "7px 9px",
+      borderRadius: "8px",
+      border: "1px solid var(--colors-border, rgba(255,255,255,0.12))",
+      background: "var(--colors-surface0, rgba(0,0,0,0.22))",
+      color: "var(--colors-foreground, #f4f4f5)",
+      font: "12.5px/1.4 system-ui, -apple-system, sans-serif",
+      outline: "none",
+    });
+    textarea.addEventListener("input", () => {
+      drawerDraftValue = textarea.value;
+    });
+    footer.appendChild(textarea);
+
+    const doReply = async () => {
+      if (drawerSending) return;
+      const text = textarea.value.trim();
+      if (!text) return;
+      drawerSending = true;
+      // Clear DOM textarea BEFORE renderDrawer(), otherwise renderDrawer() snapshots old textarea.value back!
+      textarea.value = "";
+      drawerDraftValue = "";
+      drawerError = null;
+      if (drawerThread && drawerThread.comment.id === activeComment.id) {
+        drawerThread = {
+          ...drawerThread,
+          running: true,
+          messages: [
+            ...drawerThread.messages,
+            { key: `opt:${Date.now()}`, role: "user", text },
+          ],
+        };
+      }
+      renderDrawer({ scrollMode: "bottom" });
+      try {
+        await bridge.replyComment(activeComment.id, text);
+        drawerSending = false;
+        void loadDrawerThread(activeComment.id, true);
+        if (drawerPollTimer === null) {
+          drawerPollTimer = setInterval(() => {
+            if (drawerCommentId) void loadDrawerThread(drawerCommentId, true);
+          }, 1200);
+        }
+      } catch (err) {
+        drawerSending = false;
+        const curInput = drawerEl?.querySelector("textarea") as unknown as DomTextArea | null;
+        if (curInput) curInput.value = text;
+        drawerDraftValue = text;
+        drawerError = err instanceof Error ? err.message : "发送失败";
+        renderDrawer();
+      }
+    };
+
+    const actionBtn = document.createElement("div");
+    actionBtn.setAttribute("role", "button");
+    actionBtn.textContent = isRunning ? "停止" : drawerSending ? "…" : "发送";
+    Object.assign(actionBtn.style, {
+      padding: "6px 10px",
+      borderRadius: "7px",
+      background: isRunning ? "var(--colors-surface2, rgba(255,255,255,0.12))" : "#f59e0b",
+      color: isRunning ? "var(--colors-foreground, #f4f4f5)" : "#111827",
+      fontWeight: "600",
+      fontSize: "12px",
+      cursor: "pointer",
+      flexShrink: "0",
+      whiteSpace: "nowrap",
+    });
+    actionBtn.addEventListener("click", () => {
+      if (isRunning) {
+        void bridge.cancelComment(activeComment.id).then(() => {
+          void loadDrawerThread(activeComment.id, true);
+        });
+      } else {
+        void doReply();
+      }
+    });
+
+    textarea.addEventListener("keydown", (e) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        closeDrawer();
+        return;
+      }
+      if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
+        e.preventDefault();
+        e.stopPropagation();
+        void doReply();
+      }
+    });
+
+    footer.appendChild(actionBtn);
+    drawerEl.appendChild(footer);
+
+    positionDrawer();
+    if (hadFocus) {
+      textarea.focus();
+    }
+  };
+
+  /* ---------------- Underline Rendering ---------------- */
+
+  const relayoutUnderlines = () => {
+    layoutFrame = null;
+    if (disposed) return;
+
+    overlayLayer.innerHTML = "";
+    renderedAnchors = [];
+
+    const visibleAgents = activeMainAgentIdsOnScreen(bridge);
+    // Automatically close the floating drawer & popups when user switches to a different session
+    if (
+      drawerEl &&
+      drawerMainAgentId &&
+      visibleAgents.length > 0 &&
+      !visibleAgents.includes(drawerMainAgentId)
+    ) {
+      closeDrawer();
+      hideHoverCard();
+      hideSelectionBar();
+      hideComposer();
+    }
+    for (const id of visibleAgents) {
+      if (!commentsByAgent.has(id)) fetchForAgent(id);
+    }
+
+    const messageNodes = document.querySelectorAll(MESSAGE_SELECTOR);
+    const messagesByAgent = new Map<string, DomElement[]>();
+    for (let i = 0; i < messageNodes.length; i += 1) {
+      const msg = messageNodes[i];
+      if (!isVisible(msg)) continue;
+      const agentId = agentIdOf(msg, bridge);
+      if (!agentId) continue;
+      const bucket = messagesByAgent.get(agentId) ?? [];
+      bucket.push(msg);
+      messagesByAgent.set(agentId, bucket);
+    }
+
+    const panes = visibleChatPaneRoots();
+    for (const pane of panes) {
+      const agentId = agentIdOf(pane, bridge);
+      if (!agentId) continue;
+      const bucket = messagesByAgent.get(agentId) ?? [];
+      if (!bucket.includes(pane)) bucket.push(pane);
+      messagesByAgent.set(agentId, bucket);
+    }
+
+    for (const [agentId, messages] of messagesByAgent) {
+      const comments = commentsByAgent.get(agentId);
+      if (!comments || comments.length === 0) continue;
+
+      for (const comment of comments) {
+        let matchedMsg: DomElement | null = null;
+        let matchedRange: DomRange | null = null;
+        const fp = comment.anchor.messageFingerprint.slice(0, 40);
+
+        for (let m = messages.length - 1; m >= 0; m -= 1) {
+          const msg = messages[m];
+          const text = (msg.textContent ?? "").replace(/\s+/g, " ");
+          if (fp && text.includes(fp)) {
+            const range = findAnchorRangeInMessage(msg, comment.anchor);
+            if (range) {
+              matchedMsg = msg;
+              matchedRange = range;
+              break;
+            }
+          }
+        }
+        if (!matchedRange) {
+          for (let m = messages.length - 1; m >= 0; m -= 1) {
+            const range = findAnchorRangeInMessage(messages[m], comment.anchor);
+            if (range) {
+              matchedMsg = messages[m];
+              matchedRange = range;
+              break;
+            }
+          }
+        }
+        if (!matchedMsg || !matchedRange) continue;
+
+        const clip = findScrollClipBounds(matchedMsg);
+        const rawRects = matchedRange.getClientRects();
+        const validRects: DomRect[] = [];
+        for (let rIdx = 0; rIdx < rawRects.length; rIdx += 1) {
+          const r = rawRects[rIdx];
+          if (r.width < 2 || r.height < 2) continue;
+          if (r.bottom < clip.top + 4 || r.top > clip.bottom - 4) continue;
+          validRects.push(r);
+        }
+        if (validRects.length === 0) continue;
+
+        const isHovered = hoveredCommentId === comment.id;
+        const isActiveInDrawer = drawerEl !== null && drawerCommentId === comment.id;
+        const isFlashed = flashCommentId === comment.id;
+        const isRunning = comment.runtimeStatus === "running";
+
+        for (const r of validRects) {
+          const line = document.createElement("div");
+          line.setAttribute(UI_ROOT_ATTR, "underline");
+          Object.assign(line.style, {
+            position: "fixed",
+            left: `${r.left}px`,
+            top: `${r.top}px`,
+            width: `${r.width}px`,
+            height: `${r.height}px`,
+            boxSizing: "border-box",
+            borderBottom: isRunning
+              ? "2px dashed #f59e0b"
+              : isHovered || isActiveInDrawer || isFlashed
+                ? "2px solid #f59e0b"
+                : "2px solid rgba(245, 158, 11, 0.72)",
+            background: isFlashed
+              ? "rgba(245, 158, 11, 0.25)"
+              : isHovered || isActiveInDrawer
+                ? "rgba(245, 158, 11, 0.12)"
+                : "transparent",
+            borderRadius: "2px",
+            pointerEvents: "none",
+            transition: "background 120ms ease, border-color 120ms ease",
+          });
+          overlayLayer.appendChild(line);
+        }
+
+        renderedAnchors.push({
+          comment,
+          message: matchedMsg,
+          rects: validRects,
+          bounds: unionRects(validRects),
+        });
+      }
+    }
+
+    if (selectionBar && activeSelection) {
+      placeSelectionBar();
+    }
+    if (drawerEl) {
+      positionDrawer();
+    }
+  };
+
+  const scheduleRelayout = () => {
+    if (disposed || layoutFrame !== null) return;
+    layoutFrame = window.requestAnimationFrame(relayoutUnderlines);
+  };
+
+  /* ---------------- Hover Expand Popover ---------------- */
+
+  const showHoverCard = (entry: RenderedAnchor) => {
+    clearHoverTimer();
+    if (hoveredCommentId === entry.comment.id && hoverCard) return;
+
+    hoverCard?.remove();
+    hoveredCommentId = entry.comment.id;
+    scheduleRelayout();
+
+    const card = document.createElement("div");
+    card.setAttribute(UI_ROOT_ATTR, "hover-card");
+    Object.assign(card.style, {
+      position: "fixed",
+      zIndex: "2147483100",
+      display: "flex",
+      alignItems: "center",
+      gap: "8px",
+      maxWidth: "340px",
+      padding: "6px 8px 6px 10px",
+      borderRadius: "10px",
+      border: "1px solid var(--colors-border-accent, rgba(245,158,11,0.45))",
+      background: "var(--colors-popover, #1e1e22)",
+      color: "var(--colors-foreground, #f4f4f5)",
+      boxShadow: "0 8px 24px rgba(0, 0, 0, 0.24)",
+      font: "12.5px/1.4 system-ui, -apple-system, sans-serif",
+      userSelect: "none",
+    });
+
+    const dot = document.createElement("span");
+    Object.assign(dot.style, {
+      width: "7px",
+      height: "7px",
+      borderRadius: "999px",
+      flexShrink: "0",
+      background: entry.comment.runtimeStatus === "running" ? "#3b82f6" : "#f59e0b",
+    });
+    card.appendChild(dot);
+
+    const preview = document.createElement("div");
+    Object.assign(preview.style, {
+      flex: "1",
+      minWidth: "0",
+      overflow: "hidden",
+      textOverflow: "ellipsis",
+      whiteSpace: "nowrap",
+      color: "var(--colors-foreground, #f4f4f5)",
+    });
+    const statusHint =
+      entry.comment.runtimeStatus === "running"
+        ? " · 作者回复中…"
+        : entry.comment.replyCount > 0
+          ? ` · ${entry.comment.replyCount} 条回复`
+          : "";
+    preview.textContent = `${truncateText(entry.comment.initialComment, 28)}${statusHint}`;
+    card.appendChild(preview);
+
+    const expandBtn = document.createElement("div");
+    expandBtn.setAttribute("role", "button");
+    expandBtn.textContent = "展开评论 →";
+    Object.assign(expandBtn.style, {
+      flexShrink: "0",
+      padding: "3px 9px",
+      borderRadius: "6px",
+      background: "rgba(245, 158, 11, 0.18)",
+      color: "#f59e0b",
+      fontWeight: "600",
+      fontSize: "12px",
+      cursor: "pointer",
+      whiteSpace: "nowrap",
+    });
+    expandBtn.addEventListener("mouseenter", () => {
+      expandBtn.style.background = "rgba(245, 158, 11, 0.3)";
+    });
+    expandBtn.addEventListener("mouseleave", () => {
+      expandBtn.style.background = "rgba(245, 158, 11, 0.18)";
+    });
+    expandBtn.addEventListener("mousedown", (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+    });
+    expandBtn.addEventListener("click", (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      const target = entry.comment;
+      hideHoverCard();
+      openDrawer(target.mainAgentId, target.id);
+    });
+    card.appendChild(expandBtn);
+
+    card.addEventListener("mouseenter", () => clearHoverTimer());
+    card.addEventListener("mouseleave", () => scheduleHideHoverCard());
+
+    document.body.appendChild(card);
+    hoverCard = card;
+
+    const cardW = card.offsetWidth || 240;
+    const cardH = card.offsetHeight || 34;
+    const above = entry.bounds.top - cardH - 6;
+    const top = above >= GAP ? above : entry.bounds.bottom + 6;
+    const left = entry.bounds.left + entry.bounds.width / 2 - cardW / 2;
+    card.style.left = `${Math.max(GAP, Math.min(left, window.innerWidth - cardW - GAP))}px`;
+    card.style.top = `${Math.max(GAP, Math.min(top, window.innerHeight - cardH - GAP))}px`;
+  };
+
+  /* ---------------- Selection Bar & Inline Comment Composer ---------------- */
+
+  /**
+   * Locate Paseo's native selection toolbar ("复制 | 添加到对话" / "Copy | Add to chat")
+   * near the current selection so we can dock our "评论" pill on the exact same row,
+   * whether Paseo placed its bar above or below the selection.
+   */
+  const isFloatingElement = (el: DomElement): boolean => {
+    if (typeof window.getComputedStyle !== "function") return true;
+    let cur: DomElement | null = el;
+    for (let depth = 0; cur && cur !== document.body && depth < 6; depth += 1) {
+      const pos = window.getComputedStyle(cur).position;
+      if (pos === "fixed" || pos === "absolute") return true;
+      cur = cur.parentElement;
+    }
+    return false;
+  };
+
+  const findNativeSelectionBarRect = (selRect: DomRect): DomRect | null => {
+    // Find the button/label for "添加到对话" / "Add to chat" outside our plugin UI and outside chat text
+    const nodes = document.querySelectorAll('div, span, button, [role="button"]');
+    let best: { rect: DomRect; dist: number; area: number } | null = null;
+
+    for (let i = 0; i < nodes.length; i += 1) {
+      const node = nodes[i];
+      if (node.getAttribute(UI_ROOT_ATTR) !== null || isInsidePluginUi(node)) continue;
+      const ownText = (node.textContent ?? "").trim();
+      if (
+        ownText !== "添加到对话" &&
+        ownText !== "Add to chat" &&
+        ownText !== "Add to Chat" &&
+        ownText !== "Quote"
+      ) {
+        continue;
+      }
+      // Walk up a few ancestors to find the enclosing pill container holding both Copy and Add-to-chat
+      let container: DomElement | null = node.parentElement;
+      for (let depth = 0; container && container !== document.body && depth < 6; depth += 1) {
+        const t = (container.textContent ?? "").trim();
+        if (t.length <= 48 && (t.includes("复制") || t.includes("Copy"))) {
+          const r = container.getBoundingClientRect();
+          if (
+            r.width >= 90 &&
+            r.width <= 460 &&
+            r.height >= 24 &&
+            r.height <= 68 &&
+            isFloatingElement(container)
+          ) {
+            const vDist = Math.min(
+              Math.abs(r.top - selRect.bottom),
+              Math.abs(selRect.top - r.bottom),
+            );
+            const hOverlap =
+              r.right >= selRect.left - 160 && r.left <= selRect.right + 160;
+            if (vDist <= 80 && hOverlap) {
+              const area = r.width * r.height;
+              if (!best || vDist < best.dist - 4 || (Math.abs(vDist - best.dist) <= 4 && area < best.area)) {
+                best = { rect: r, dist: vDist, area };
+              }
+            }
+          }
+          break;
+        }
+        container = container.parentElement;
+      }
+    }
+    return best?.rect ?? null;
+  };
+
+  const placeSelectionBar = () => {
+    if (!selectionBar || !activeSelection) return;
+    const rect = activeSelection.range.getBoundingClientRect();
+    if (!rect.width && !rect.height) {
+      hideSelectionBar();
+      return;
+    }
+
+    const nativeRect = findNativeSelectionBarRect(rect);
+    if (nativeRect) {
+      selectionBar.style.height = `${Math.round(nativeRect.height)}px`;
+      const w = selectionBar.offsetWidth || 86;
+      const rightSlot = nativeRect.right + 6;
+      const left =
+        rightSlot + w <= window.innerWidth - GAP
+          ? rightSlot
+          : Math.max(GAP, nativeRect.left - w - 6);
+      selectionBar.style.left = `${Math.round(left)}px`;
+      selectionBar.style.top = `${Math.round(nativeRect.top)}px`;
+      selectionBar.style.visibility = "visible";
+      return;
+    }
+
+    // Fallback when native toolbar isn't shown: place above selection if room, else below.
+    selectionBar.style.height = "34px";
+    const w = selectionBar.offsetWidth || 86;
+    const h = selectionBar.offsetHeight || 34;
+    const above = rect.top - h - GAP;
+    const top = above >= GAP ? above : rect.bottom + GAP;
+    const left = rect.left + rect.width / 2 - w / 2;
+    selectionBar.style.left = `${Math.max(GAP, Math.min(left, window.innerWidth - w - GAP))}px`;
+    selectionBar.style.top = `${Math.max(GAP, Math.min(top, window.innerHeight - h - GAP))}px`;
+    selectionBar.style.visibility =
+      rect.bottom < 0 || rect.top > window.innerHeight ? "hidden" : "visible";
+  };
+
+  const openInlineComposer = (picked: PickedSelection) => {
+    hideSelectionBar();
+    hideHoverCard();
+    hideComposer();
+
+    const rect = picked.range.getBoundingClientRect();
+    const card = document.createElement("div");
+    card.setAttribute(UI_ROOT_ATTR, "composer");
+    Object.assign(card.style, {
+      position: "fixed",
+      zIndex: "2147483200",
+      width: "320px",
+      maxWidth: "calc(100vw - 16px)",
+      padding: "10px",
+      borderRadius: "12px",
+      border: "1px solid var(--colors-border-accent, rgba(245,158,11,0.45))",
+      background: "var(--colors-popover, #1e1e22)",
+      color: "var(--colors-foreground, #f4f4f5)",
+      boxShadow: "0 12px 32px rgba(0, 0, 0, 0.3)",
+      font: "13px/1.45 system-ui, -apple-system, sans-serif",
+      display: "flex",
+      flexDirection: "column",
+      gap: "8px",
+    });
+
+    const quote = document.createElement("div");
+    quote.textContent = `“${truncateText(picked.text, 90)}”`;
+    Object.assign(quote.style, {
+      padding: "4px 8px",
+      borderLeft: "2.5px solid #f59e0b",
+      background: "rgba(245, 158, 11, 0.08)",
+      borderRadius: "0 6px 6px 0",
+      fontSize: "12px",
+      color: "var(--colors-foreground-muted, #a1a1aa)",
+      overflow: "hidden",
+      textOverflow: "ellipsis",
+      whiteSpace: "nowrap",
+    });
+    card.appendChild(quote);
+
+    const textarea = document.createElement("textarea") as unknown as DomTextArea;
+    textarea.rows = 3;
+    textarea.placeholder = "写下你的评论或追问（Enter 发送，Shift+Enter 换行）…";
+    Object.assign(textarea.style, {
+      width: "100%",
+      boxSizing: "border-box",
+      resize: "vertical",
+      minHeight: "64px",
+      maxHeight: "160px",
+      padding: "8px",
+      borderRadius: "8px",
+      border: "1px solid var(--colors-border, rgba(255,255,255,0.14))",
+      background: "var(--colors-surface1, rgba(0,0,0,0.18))",
+      color: "var(--colors-foreground, #f4f4f5)",
+      font: "13px/1.45 system-ui, -apple-system, sans-serif",
+      outline: "none",
+    });
+    card.appendChild(textarea);
+
+    const footer = document.createElement("div");
+    Object.assign(footer.style, {
+      display: "flex",
+      alignItems: "center",
+      justifyContent: "space-between",
+      gap: "8px",
+    });
+
+    const errorEl = document.createElement("div");
+    Object.assign(errorEl.style, {
+      fontSize: "11.5px",
+      color: "#ef4444",
+      flex: "1",
+      minWidth: "0",
+    });
+    footer.appendChild(errorEl);
+
+    const actions = document.createElement("div");
+    Object.assign(actions.style, { display: "flex", gap: "6px", flexShrink: "0" });
+
+    const cancelBtn = document.createElement("div");
+    cancelBtn.setAttribute("role", "button");
+    cancelBtn.textContent = "取消";
+    Object.assign(cancelBtn.style, {
+      padding: "4px 10px",
+      borderRadius: "6px",
+      border: "1px solid var(--colors-border, rgba(255,255,255,0.14))",
+      color: "var(--colors-foreground-muted, #a1a1aa)",
+      fontSize: "12px",
+      cursor: "pointer",
+    });
+    cancelBtn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      hideComposer();
+    });
+    actions.appendChild(cancelBtn);
+
+    const submitBtn = document.createElement("div");
+    submitBtn.setAttribute("role", "button");
+    submitBtn.textContent = "发送评论";
+    Object.assign(submitBtn.style, {
+      padding: "4px 12px",
+      borderRadius: "6px",
+      background: "#f59e0b",
+      color: "#111827",
+      fontWeight: "600",
+      fontSize: "12px",
+      cursor: "pointer",
+    });
+    actions.appendChild(submitBtn);
+    footer.appendChild(actions);
+    card.appendChild(footer);
+
+    let submitting = false;
+    const submit = async () => {
+      if (submitting) return;
+      const commentText = textarea.value.trim();
+      if (!commentText) {
+        textarea.focus();
+        return;
+      }
+      submitting = true;
+      submitBtn.textContent = "发送中…";
+      submitBtn.style.opacity = "0.7";
+      errorEl.textContent = "";
+      try {
+        const created = await bridge.createComment(picked.agentId, picked.anchor, commentText);
+        const existing = commentsByAgent.get(picked.agentId) ?? [];
+        commentsByAgent.set(picked.agentId, [...existing, created]);
+        hideComposer();
+        document.getSelection()?.removeAllRanges();
+        scheduleRelayout();
+        openDrawer(picked.agentId, created.id);
+      } catch (err) {
+        submitting = false;
+        submitBtn.textContent = "发送评论";
+        submitBtn.style.opacity = "1";
+        errorEl.textContent = err instanceof Error ? err.message : "评论发送失败";
+      }
+    };
+
+    submitBtn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      void submit();
+    });
+
+    textarea.addEventListener("keydown", (e) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        hideComposer();
+        return;
+      }
+      if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
+        e.preventDefault();
+        e.stopPropagation();
+        void submit();
+      }
+    });
+
+    card.addEventListener("mousedown", (e) => e.stopPropagation());
+    card.addEventListener("mouseup", (e) => e.stopPropagation());
+
+    document.body.appendChild(card);
+    composerCard = card;
+
+    const cardW = card.offsetWidth || 320;
+    const cardH = card.offsetHeight || 168;
+    const below = rect.bottom + GAP;
+    const top =
+      below + cardH <= window.innerHeight - GAP
+        ? below
+        : Math.max(GAP, rect.top - cardH - GAP);
+    const left = rect.left + rect.width / 2 - cardW / 2;
+    card.style.left = `${Math.max(GAP, Math.min(left, window.innerWidth - cardW - GAP))}px`;
+    card.style.top = `${Math.max(GAP, Math.min(top, window.innerHeight - cardH - GAP))}px`;
+
+    setTimeout(() => textarea.focus(), 0);
+  };
+
+  const showSelectionBar = (picked: PickedSelection) => {
+    hideSelectionBar();
+    activeSelection = picked;
+
+    const bar = document.createElement("div");
+    bar.setAttribute(UI_ROOT_ATTR, "selection-bar");
+    bar.setAttribute("role", "toolbar");
+    Object.assign(bar.style, {
+      position: "fixed",
+      zIndex: "2147483050",
+      display: "flex",
+      alignItems: "center",
+      boxSizing: "border-box",
+      height: "34px",
+      padding: "0 4px",
+      borderRadius: "999px",
+      border: "1px solid var(--colors-border, rgba(255,255,255,0.16))",
+      background: "var(--colors-popover, #1e1e22)",
+      color: "var(--colors-foreground, #f4f4f5)",
+      boxShadow: "0 6px 18px rgba(0, 0, 0, 0.24)",
+      font: "12.5px/1 system-ui, -apple-system, sans-serif",
+      userSelect: "none",
+      whiteSpace: "nowrap",
+    });
+
+    const btn = document.createElement("div");
+    btn.setAttribute("role", "button");
+    btn.textContent = "💬 评论";
+    const hint = document.createElement("span");
+    hint.textContent = "C";
+    Object.assign(hint.style, {
+      marginLeft: "5px",
+      fontSize: "11px",
+      color: "var(--colors-foreground-muted, #a1a1aa)",
+    });
+    btn.appendChild(hint);
+    Object.assign(btn.style, {
+      display: "flex",
+      alignItems: "center",
+      height: "26px",
+      padding: "0 10px",
+      borderRadius: "999px",
+      cursor: "pointer",
+      fontWeight: "500",
+    });
+    btn.addEventListener("mouseenter", () => {
+      btn.style.background = "var(--colors-interaction-highlight, rgba(255,255,255,0.08))";
+    });
+    btn.addEventListener("mouseleave", () => {
+      btn.style.background = "transparent";
+    });
+    btn.addEventListener("mousedown", (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+    });
+    btn.addEventListener("mouseup", (e) => e.stopPropagation());
+    btn.addEventListener("click", (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      openInlineComposer(picked);
+    });
+    bar.appendChild(btn);
+
+    document.body.appendChild(bar);
+    selectionBar = bar;
+    placeSelectionBar();
+    // Re-align over the next ~300ms in case Paseo's native selection bar mounts asynchronously
+    for (const delay of [20, 60, 140, 260]) {
+      setTimeout(() => {
+        if (selectionBar === bar) placeSelectionBar();
+      }, delay);
+    }
+  };
+
+  /* ---------------- Global Event Listeners ---------------- */
+
+  const findAnchorAtPoint = (x: number, y: number): RenderedAnchor | null => {
+    for (let i = renderedAnchors.length - 1; i >= 0; i -= 1) {
+      const entry = renderedAnchors[i];
+      for (const r of entry.rects) {
+        if (x >= r.left - 2 && x <= r.right + 2 && y >= r.top - 2 && y <= r.bottom + 5) {
+          return entry;
+        }
+      }
+    }
+    return null;
+  };
+
+  const checkSelection = () => {
+    setTimeout(() => {
+      if (disposed || composerCard) return;
+      const picked = readSelection(bridge);
+      if (picked) showSelectionBar(picked);
+      else hideSelectionBar();
+    }, 0);
+  };
+
+  const onMouseDown = (event: DomEvent) => {
+    if (composerCard && !isInsidePluginUi(event.target)) {
+      hideComposer();
+    }
+  };
+
+  const onMouseUp = (event: DomEvent) => {
+    if (event.button !== undefined && event.button !== 0) return;
+    if (isInsidePluginUi(event.target)) return;
+    checkSelection();
+  };
+
+  const onMouseMove = (event: DomEvent) => {
+    if (composerCard) return;
+    if (isInsidePluginUi(event.target)) {
+      if (hoverCard && hoverCard.contains(event.target)) clearHoverTimer();
+      return;
+    }
+    const x = event.clientX;
+    const y = event.clientY;
+    if (x === undefined || y === undefined) return;
+    const hit = findAnchorAtPoint(x, y);
+    if (hit) {
+      showHoverCard(hit);
+    } else if (hoverCard) {
+      scheduleHideHoverCard();
+    }
+  };
+
+  const onClick = (event: DomEvent) => {
+    if (composerCard || isInsidePluginUi(event.target)) return;
+    const sel = document.getSelection();
+    if (sel && !sel.isCollapsed && sel.toString().trim().length > 0) return;
+    const x = event.clientX;
+    const y = event.clientY;
+    if (x === undefined || y === undefined) return;
+    const hit = findAnchorAtPoint(x, y);
+    if (hit) {
+      hideHoverCard();
+      openDrawer(hit.comment.mainAgentId, hit.comment.id);
+    }
+  };
+
+  const onKeyDown = (event: DomEvent) => {
+    if (event.key === "Escape") {
+      if (composerCard) {
+        hideComposer();
+        return;
+      }
+      if (selectionBar) {
+        hideSelectionBar();
+        return;
+      }
+      if (hoverCard) {
+        hideHoverCard();
+        return;
+      }
+      if (drawerEl) {
+        closeDrawer();
+      }
+      return;
+    }
+    if (!selectionBar || !activeSelection) return;
+    if (event.ctrlKey || event.metaKey || event.altKey || event.isComposing) return;
+    if (isEditable(document.activeElement)) return;
+    if (event.key?.toLowerCase() === "c") {
+      event.preventDefault();
+      event.stopPropagation();
+      openInlineComposer(activeSelection);
+    }
+  };
+
+  const onKeyUp = (event: DomEvent) => {
+    if (event.shiftKey || event.key === "Shift") checkSelection();
+  };
+
+  const onSelectionChange = () => {
+    if (!selectionBar) return;
+    const sel = document.getSelection();
+    if (!sel || sel.isCollapsed) hideSelectionBar();
+  };
+
+  const onScrollOrResize = () => {
+    if (hoverCard) hideHoverCard();
+    scheduleRelayout();
+  };
+
+  const onRouteChange = () => {
+    scheduleRelayout();
+  };
+
+  document.addEventListener("mousedown", onMouseDown, true);
+  document.addEventListener("mouseup", onMouseUp);
+  document.addEventListener("mousemove", onMouseMove);
+  document.addEventListener("click", onClick);
+  document.addEventListener("keydown", onKeyDown, true);
+  document.addEventListener("keyup", onKeyUp);
+  document.addEventListener("selectionchange", onSelectionChange);
+  document.addEventListener("scroll", onScrollOrResize, true);
+  window.addEventListener("resize", onScrollOrResize);
+  window.addEventListener("popstate", onRouteChange);
+  window.addEventListener("hashchange", onRouteChange);
+
+  const observer = new MutationObserver(() => {
+    scheduleRelayout();
+  });
+  observer.observe(document.body, { childList: true, subtree: true });
+
+  const unsubscribeChanges = bridge.subscribeChanges((mainAgentId) => {
+    fetchForAgent(mainAgentId, true);
+    if (drawerEl && drawerMainAgentId === mainAgentId && drawerCommentId) {
+      void loadDrawerThread(drawerCommentId, true);
+    }
+  });
+
+  const pollTimer = setInterval(() => {
+    if (disposed) return;
+    syncVisibleAgents(true);
+  }, 5000);
+
+  syncVisibleAgents(true);
+  scheduleRelayout();
+
+  const dispose = () => {
+    disposed = true;
+    stopDrawerPolling();
+    clearInterval(pollTimer);
+    if (flashTimer !== null) clearTimeout(flashTimer);
+    clearHoverTimer();
+    if (layoutFrame !== null) window.cancelAnimationFrame(layoutFrame);
+    unsubscribeChanges();
+    observer.disconnect();
+    document.removeEventListener("mousedown", onMouseDown, true);
+    document.removeEventListener("mouseup", onMouseUp);
+    document.removeEventListener("mousemove", onMouseMove);
+    document.removeEventListener("click", onClick);
+    document.removeEventListener("keydown", onKeyDown, true);
+    document.removeEventListener("keyup", onKeyUp);
+    document.removeEventListener("selectionchange", onSelectionChange);
+    document.removeEventListener("scroll", onScrollOrResize, true);
+    window.removeEventListener("resize", onScrollOrResize);
+    window.removeEventListener("popstate", onRouteChange);
+    window.removeEventListener("hashchange", onRouteChange);
+    hideSelectionBar();
+    hideComposer();
+    hideHoverCard();
+    closeDrawer();
+    overlayLayer.remove();
+  };
+
+  return { openDrawer, closeDrawer, dispose };
+}

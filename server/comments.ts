@@ -1,0 +1,655 @@
+import type { PluginHandlerContext } from "@getpaseo/plugin/server";
+import type {
+  CommentAnchor,
+  CommentMessage,
+  CommentRuntimeStatus,
+  CommentView,
+  RenderedMath,
+} from "../shared/contracts";
+import { renderMathAssetsForTexts } from "./math";
+import * as store from "./store";
+import type { CommentRecord } from "./store";
+
+export type PaseoApi = PluginHandlerContext["paseo"];
+type AgentHandle = ReturnType<PaseoApi["agents"]["ref"]>;
+type TimelinePage = Awaited<ReturnType<AgentHandle["timeline"]["refetch"]>>;
+
+export interface CommentChangeEvent {
+  mainAgentId: string;
+  commentId?: string;
+  reason: "created" | "replied" | "resolved" | "deleted" | "updated" | "forked";
+  at: number;
+}
+
+const listeners = new Set<(event: CommentChangeEvent) => void>();
+
+export function onCommentChange(listener: (event: CommentChangeEvent) => void): () => void {
+  listeners.add(listener);
+  return () => {
+    listeners.delete(listener);
+  };
+}
+
+function emitChange(event: CommentChangeEvent): void {
+  for (const listener of listeners) {
+    try {
+      listener(event);
+    } catch {
+      // Ignore individual subscriber errors.
+    }
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* Context Snapshot Construction                                       */
+/* ------------------------------------------------------------------ */
+
+const MAX_CONTEXT_BUDGET = 24_000;
+const MAX_MESSAGE_CHARS = 4_000;
+const CONTEXT_HEADER = "# 主对话前文上下文（截至被评论段落）";
+
+function truncate(text: string, max: number): string {
+  const clean = text.trim();
+  if (clean.length <= max) return clean;
+  return `${clean.slice(0, max)}…`;
+}
+
+function normalizeForMatch(text: string): string {
+  return text.replace(/\s+/g, " ").trim();
+}
+
+interface MainMessageUnit {
+  role: "user" | "assistant";
+  text: string;
+}
+
+async function fetchMainMessages(paseo: PaseoApi, mainAgentId: string): Promise<MainMessageUnit[]> {
+  const page: TimelinePage = await paseo.agents.ref(mainAgentId).timeline.refetch({
+    direction: "tail",
+    limit: 160,
+    projection: "canonical",
+  });
+  const units: MainMessageUnit[] = [];
+  for (const entry of page.entries) {
+    const item = entry.item;
+    if (item.type === "user_message" && item.text.trim()) {
+      units.push({ role: "user", text: item.text });
+    } else if (item.type === "assistant_message" && item.text.trim()) {
+      units.push({ role: "assistant", text: item.text });
+    }
+  }
+  return units;
+}
+
+function buildAuthorContextAttachment(
+  messages: MainMessageUnit[],
+  anchor: CommentAnchor,
+): string {
+  const needle = normalizeForMatch(anchor.selectedText);
+  const fingerprint = normalizeForMatch(anchor.messageFingerprint);
+
+  let targetIndex = -1;
+  if (fingerprint) {
+    for (let i = messages.length - 1; i >= 0; i -= 1) {
+      const norm = normalizeForMatch(messages[i].text);
+      if (norm.includes(needle) && norm.includes(fingerprint.slice(0, 60))) {
+        targetIndex = i;
+        break;
+      }
+    }
+  }
+  if (targetIndex < 0 && needle) {
+    for (let i = messages.length - 1; i >= 0; i -= 1) {
+      if (normalizeForMatch(messages[i].text).includes(needle)) {
+        targetIndex = i;
+        break;
+      }
+    }
+  }
+
+  const relevant = targetIndex >= 0 ? messages.slice(0, targetIndex + 1) : messages;
+  const targetMsg = targetIndex >= 0 ? messages[targetIndex] : null;
+
+  const priorMessages = targetIndex >= 0 ? relevant.slice(0, targetIndex) : relevant;
+  const renderedPrior: string[] = [];
+  let used = 0;
+  const targetBudget = targetMsg ? Math.min(targetMsg.text.length, 8_000) : 0;
+  const priorBudget = Math.max(4_000, MAX_CONTEXT_BUDGET - targetBudget);
+
+  for (let i = priorMessages.length - 1; i >= 0; i -= 1) {
+    const msg = priorMessages[i];
+    const label = msg.role === "user" ? "用户" : "作者（你）";
+    const block = `### ${label}\n${truncate(msg.text, MAX_MESSAGE_CHARS)}`;
+    if (used + block.length > priorBudget && renderedPrior.length > 0) break;
+    used += block.length;
+    renderedPrior.unshift(block);
+  }
+
+  const sections: string[] = [];
+  sections.push(CONTEXT_HEADER);
+  if (renderedPrior.length > 0) {
+    sections.push(renderedPrior.join("\n\n"));
+  } else {
+    sections.push("（无更早的前文消息）");
+  }
+
+  if (targetMsg) {
+    const label = targetMsg.role === "user" ? "用户原话" : "作者（你）写的完整回复";
+    sections.push(`# 被评论消息全文（${label}）\n${truncate(targetMsg.text, 8_000)}`);
+  }
+
+  const snippetContext = [
+    anchor.prefix ? `前文片段: …${anchor.prefix}` : "",
+    `选中句子: 「${anchor.selectedText}」`,
+    anchor.suffix ? `后文片段: ${anchor.suffix}…` : "",
+  ]
+    .filter(Boolean)
+    .join("\n");
+
+  sections.push(`# 用户划词锚点\n${snippetContext}`);
+  return sections.join("\n\n");
+}
+
+function buildAuthorSystemPrompt(anchor: CommentAnchor): string {
+  return [
+    "你正在以「文档作者」的身份回复读者在你的回复正文上留下的一条划词批注（类似飞书文档评论）。",
+    "背景：附件《主对话上下文.md》包含了截至该段落为止的完整对话上下文，以及包含被划词句子的完整原文。",
+    `读者划中的句子是：「${truncate(anchor.selectedText, 400)}」。`,
+    "回复原则：",
+    "1. 直接以作者视角回应这条评论——解释意图、补充细节、修正错误或回应质疑，无需复述整篇原文。",
+    "2. 紧扣被划中的句子和前文上下文，回答简洁清晰、重点突出。",
+    "3. 这是一条原地挂在评论下方的轻量讨论线程：除非读者明确要求改文件或执行命令，否则不要修改工作区文件。",
+    "4. 使用与读者评论相同的语言回复。",
+  ].join("\n");
+}
+
+/**
+ * Strip the synthetic quote header and any inlined context attachment appended to the
+ * initial user_message by providers (such as Antigravity ACP) so the comment drawer shows
+ * only the user's actual comment.
+ */
+function cleanInitialUserMessage(text: string, fallback: string): string {
+  let s = text;
+  const ctxIdx = s.indexOf(CONTEXT_HEADER);
+  if (ctxIdx >= 0) {
+    s = s.slice(0, ctxIdx);
+  }
+  s = s.replace(/^>\s*划词引用：[^\n]*\n+/, "");
+  const cleaned = s.trim();
+  return cleaned || fallback;
+}
+
+/* ------------------------------------------------------------------ */
+/* View & Thread Hydration                                             */
+/* ------------------------------------------------------------------ */
+
+function runtimeStatusOf(status: string | undefined, archivedAt?: string | null): CommentRuntimeStatus {
+  if (archivedAt) return "closed";
+  switch (status) {
+    case "initializing":
+    case "idle":
+    case "running":
+    case "error":
+    case "closed":
+      return status;
+    default:
+      return "idle";
+  }
+}
+
+async function hydrateComment(paseo: PaseoApi, record: CommentRecord): Promise<CommentView> {
+  let runtimeStatus: CommentRuntimeStatus = "idle";
+  let replyCount = 0;
+  let lastReplyPreview: string | null = null;
+
+  try {
+    const ref = paseo.agents.ref(record.backingAgentId);
+    const snap = await ref.refresh().catch(() => null);
+    if (!snap) {
+      runtimeStatus = "closed";
+    } else {
+      runtimeStatus = runtimeStatusOf(snap.agent.status, snap.agent.archivedAt);
+    }
+
+    const page = await ref.timeline
+      .refetch({ direction: "tail", limit: 60, projection: "canonical" })
+      .catch(() => null);
+    if (page) {
+      for (const entry of page.entries) {
+        if (entry.item.type === "assistant_message" && entry.item.text.trim()) {
+          replyCount += 1;
+          lastReplyPreview = truncate(entry.item.text.replace(/\s+/g, " "), 140);
+        }
+      }
+    }
+  } catch {
+    runtimeStatus = "closed";
+  }
+
+  return {
+    id: record.id,
+    mainAgentId: record.mainAgentId,
+    workspaceId: record.workspaceId,
+    backingAgentId: record.backingAgentId,
+    forkedAgentId: record.forkedAgentId ?? null,
+    anchor: record.anchor,
+    initialComment: record.initialComment,
+    status: record.status,
+    runtimeStatus,
+    replyCount,
+    lastReplyPreview,
+    createdAt: record.createdAt,
+    updatedAt: record.updatedAt,
+  };
+}
+
+export async function getCommentThread(
+  paseo: PaseoApi,
+  commentId: string,
+): Promise<{
+  comment: CommentView;
+  messages: CommentMessage[];
+  running: boolean;
+  mathAssets: Record<string, RenderedMath>;
+}> {
+  await store.ensureLoaded();
+  const record = store.getComment(commentId);
+  if (!record) throw new Error("评论不存在");
+
+  const ref = paseo.agents.ref(record.backingAgentId);
+  const [snap, page] = await Promise.all([
+    ref.refresh().catch(() => null),
+    ref.timeline.refetch({ direction: "tail", limit: 120, projection: "canonical" }).catch(() => null),
+  ]);
+
+  const runtimeStatus = !snap
+    ? "closed"
+    : runtimeStatusOf(snap.agent.status, snap.agent.archivedAt);
+
+  const messages: CommentMessage[] = [];
+  let sawUser = false;
+  let replyCount = 0;
+  let lastReplyPreview: string | null = null;
+
+  if (page) {
+    for (const entry of page.entries) {
+      const item = entry.item;
+      if (item.type === "user_message" && item.text.trim()) {
+        const text = !sawUser
+          ? cleanInitialUserMessage(item.text, record.initialComment)
+          : item.text.trim();
+        sawUser = true;
+        messages.push({
+          key: `seq:${entry.seqStart}`,
+          role: "user",
+          text,
+        });
+      } else if (item.type === "assistant_message" && item.text.trim()) {
+        replyCount += 1;
+        lastReplyPreview = truncate(item.text.replace(/\s+/g, " "), 140);
+        messages.push({
+          key: `seq:${entry.seqStart}`,
+          role: "assistant",
+          text: item.text,
+        });
+      } else if (item.type === "error" && item.message) {
+        messages.push({
+          key: `seq:${entry.seqStart}`,
+          role: "error",
+          text: item.message,
+        });
+      }
+    }
+  }
+
+  if (!sawUser && record.initialComment) {
+    messages.unshift({
+      key: "initial-comment",
+      role: "user",
+      text: record.initialComment,
+    });
+  }
+
+  const comment: CommentView = {
+    id: record.id,
+    mainAgentId: record.mainAgentId,
+    workspaceId: record.workspaceId,
+    backingAgentId: record.backingAgentId,
+    forkedAgentId: record.forkedAgentId ?? null,
+    anchor: record.anchor,
+    initialComment: record.initialComment,
+    status: record.status,
+    runtimeStatus,
+    replyCount,
+    lastReplyPreview,
+    createdAt: record.createdAt,
+    updatedAt: record.updatedAt,
+  };
+
+  const assistantTexts = messages.filter((m) => m.role === "assistant").map((m) => m.text);
+  const mathAssets = await renderMathAssetsForTexts(paseo, assistantTexts).catch(() => ({}));
+
+  return {
+    comment,
+    messages,
+    running: runtimeStatus === "running" || runtimeStatus === "initializing",
+    mathAssets,
+  };
+}
+
+/* ------------------------------------------------------------------ */
+/* Operations                                                          */
+/* ------------------------------------------------------------------ */
+
+export async function listComments(paseo: PaseoApi, mainAgentId: string): Promise<CommentView[]> {
+  await store.ensureLoaded();
+  const list = store.listByMainAgent(mainAgentId);
+  return Promise.all(list.map((record) => hydrateComment(paseo, record)));
+}
+
+export async function createComment(
+  paseo: PaseoApi,
+  input: { mainAgentId: string; anchor: CommentAnchor; comment: string },
+): Promise<CommentView> {
+  await store.ensureLoaded();
+
+  const mainSnap = await paseo.agents.ref(input.mainAgentId).refresh();
+  if (!mainSnap) {
+    throw new Error("主会话不存在或已不可用");
+  }
+  const main = mainSnap.agent;
+  if (!main.workspaceId) {
+    throw new Error("主会话缺少所属 workspace，无法创建评论线程");
+  }
+
+  const messages = await fetchMainMessages(paseo, input.mainAgentId).catch(() => []);
+  const contextMarkdown = buildAuthorContextAttachment(messages, input.anchor);
+  const systemPrompt = buildAuthorSystemPrompt(input.anchor);
+
+  const commentId = store.newCommentId();
+  const provider = main.provider;
+  const model = main.model ?? "";
+  const providerSpec = model ? `${provider}/${model}` : provider;
+
+  const firstPrompt = [
+    `> 划词引用：「${truncate(input.anchor.selectedText, 600)}」`,
+    "",
+    input.comment,
+  ].join("\n");
+
+  const now = Date.now();
+  const title = `[评论] ${truncate(input.anchor.selectedText.replace(/\s+/g, " "), 36)}`;
+
+  const handle = await paseo.workspaces.ref(main.workspaceId).agents.create({
+    config: {
+      provider: providerSpec,
+      ...(main.thinkingOptionId ? { thinkingOptionId: main.thinkingOptionId } : {}),
+      systemPrompt,
+    },
+    title,
+    prompt: firstPrompt,
+    background: true,
+    attachments: [
+      {
+        type: "text",
+        mimeType: "text/plain",
+        title: "主对话上下文.md",
+        text: contextMarkdown,
+      },
+    ],
+    labels: {
+      "inline-comment": "1",
+      "inline-comment.id": commentId,
+      "inline-comment.main": input.mainAgentId,
+    },
+    metadata: {
+      "inlineComments.commentId": commentId,
+      "inlineComments.mainAgentId": input.mainAgentId,
+      "inlineComments.selectedText": truncate(input.anchor.selectedText, 240),
+    },
+  });
+
+  const record: CommentRecord = {
+    id: commentId,
+    mainAgentId: input.mainAgentId,
+    workspaceId: main.workspaceId,
+    backingAgentId: handle.id,
+    provider,
+    model,
+    anchor: input.anchor,
+    initialComment: input.comment,
+    status: "open",
+    createdAt: now,
+    updatedAt: now,
+  };
+  store.upsertComment(record);
+
+  emitChange({
+    mainAgentId: input.mainAgentId,
+    commentId,
+    reason: "created",
+    at: now,
+  });
+
+  return {
+    id: record.id,
+    mainAgentId: record.mainAgentId,
+    workspaceId: record.workspaceId,
+    backingAgentId: record.backingAgentId,
+    forkedAgentId: null,
+    anchor: record.anchor,
+    initialComment: record.initialComment,
+    status: record.status,
+    runtimeStatus: "running",
+    replyCount: 0,
+    lastReplyPreview: null,
+    createdAt: now,
+    updatedAt: now,
+  };
+}
+
+/**
+ * Promote an inline comment into a real, visible Fork session in the Paseo sidebar
+ * (linked under the main session via `parent`), seeded with both the prior main context
+ * and the full comment discussion transcript so far.
+ */
+export async function forkComment(
+  paseo: PaseoApi,
+  commentId: string,
+): Promise<{ agentId: string; workspaceId: string; created: boolean }> {
+  await store.ensureLoaded();
+  const record = store.getComment(commentId);
+  if (!record) throw new Error("评论不存在");
+
+  // Reuse existing forked session if still live & unarchived
+  if (record.forkedAgentId) {
+    const existing = await paseo.agents.ref(record.forkedAgentId).refresh().catch(() => null);
+    if (existing && !existing.agent.archivedAt) {
+      return {
+        agentId: record.forkedAgentId,
+        workspaceId: record.workspaceId,
+        created: false,
+      };
+    }
+  }
+
+  const mainSnap = await paseo.agents.ref(record.mainAgentId).refresh().catch(() => null);
+  const main = mainSnap?.agent;
+  const provider = main?.provider ?? record.provider;
+  const model = main?.model ?? record.model;
+  const providerSpec = model ? `${provider}/${model}` : provider;
+
+  const [mainMessages, thread] = await Promise.all([
+    fetchMainMessages(paseo, record.mainAgentId).catch(() => []),
+    getCommentThread(paseo, commentId),
+  ]);
+
+  const contextMarkdown = buildAuthorContextAttachment(mainMessages, record.anchor);
+  const commentLines: string[] = [
+    `# 划词评论讨论记录`,
+    "",
+    `> 划词原文：「${record.anchor.selectedText}」`,
+    "",
+  ];
+  for (const msg of thread.messages) {
+    const who = msg.role === "assistant" ? "作者" : msg.role === "user" ? "用户" : "错误";
+    commentLines.push(`### ${who}\n${msg.text}`);
+  }
+
+  const title = `Fork · ${truncate(record.anchor.selectedText.replace(/\s+/g, " "), 36)}`;
+  const handle = await paseo.workspaces.ref(record.workspaceId).agents.create({
+    config: {
+      provider: providerSpec,
+      ...(main?.thinkingOptionId ? { thinkingOptionId: main.thinkingOptionId } : {}),
+    },
+    title,
+    parent: record.mainAgentId,
+    prompt: [
+      `我从主对话的划词评论「${truncate(record.anchor.selectedText, 120)}」分叉出了这个独立会话。`,
+      "附件中包含了主对话前文上下文和刚才的评论问答记录。请先简短确认你已接续上下文，接下来我会在这里继续深入讨论。",
+    ].join("\n"),
+    attachments: [
+      {
+        type: "text",
+        mimeType: "text/plain",
+        title: "主对话上下文.md",
+        text: contextMarkdown,
+      },
+      {
+        type: "text",
+        mimeType: "text/plain",
+        title: "划词评论记录.md",
+        text: commentLines.join("\n\n"),
+      },
+    ],
+    labels: {
+      "inline-comment-fork": "1",
+      "inline-comment.id": record.id,
+      "inline-comment.main": record.mainAgentId,
+    },
+  });
+
+  const now = Date.now();
+  store.upsertComment({
+    ...record,
+    forkedAgentId: handle.id,
+    updatedAt: now,
+  });
+
+  emitChange({
+    mainAgentId: record.mainAgentId,
+    commentId: record.id,
+    reason: "forked",
+    at: now,
+  });
+
+  return {
+    agentId: handle.id,
+    workspaceId: record.workspaceId,
+    created: true,
+  };
+}
+
+export async function replyComment(
+  paseo: PaseoApi,
+  commentId: string,
+  text: string,
+): Promise<{ ok: boolean; backingAgentId: string; behavior: "send" | "interrupt" }> {
+  await store.ensureLoaded();
+  const record = store.getComment(commentId);
+  if (!record) throw new Error("评论不存在");
+
+  const ref = paseo.agents.ref(record.backingAgentId);
+  const snap = await ref.refresh().catch(() => null);
+  if (!snap || snap.agent.archivedAt) {
+    throw new Error("该评论背后的对话已关闭，无法继续追问");
+  }
+
+  const busy = snap.agent.status === "running";
+  const behavior: "send" | "interrupt" = busy ? "interrupt" : "send";
+  await ref.send(text, busy ? { activeTurnBehavior: "interrupt" } : undefined);
+
+  const now = Date.now();
+  store.upsertComment({
+    ...record,
+    status: "open",
+    updatedAt: now,
+  });
+
+  emitChange({
+    mainAgentId: record.mainAgentId,
+    commentId: record.id,
+    reason: "replied",
+    at: now,
+  });
+
+  return { ok: true, backingAgentId: record.backingAgentId, behavior };
+}
+
+export async function setCommentResolved(
+  paseo: PaseoApi,
+  commentId: string,
+  resolved: boolean,
+): Promise<CommentView> {
+  await store.ensureLoaded();
+  const record = store.getComment(commentId);
+  if (!record) throw new Error("评论不存在");
+
+  const now = Date.now();
+  const updated: CommentRecord = {
+    ...record,
+    status: resolved ? "resolved" : "open",
+    updatedAt: now,
+  };
+  store.upsertComment(updated);
+
+  emitChange({
+    mainAgentId: record.mainAgentId,
+    commentId: record.id,
+    reason: "resolved",
+    at: now,
+  });
+
+  return hydrateComment(paseo, updated);
+}
+
+export async function deleteComment(paseo: PaseoApi, commentId: string): Promise<void> {
+  await store.ensureLoaded();
+  const record = store.getComment(commentId);
+  if (!record) return;
+
+  try {
+    await paseo.agents.ref(record.backingAgentId).archive();
+  } catch {
+    // Best effort archive.
+  }
+
+  store.removeComment(commentId);
+
+  emitChange({
+    mainAgentId: record.mainAgentId,
+    commentId: record.id,
+    reason: "deleted",
+    at: Date.now(),
+  });
+}
+
+export async function cancelComment(paseo: PaseoApi, commentId: string): Promise<void> {
+  await store.ensureLoaded();
+  const record = store.getComment(commentId);
+  if (!record) return;
+
+  try {
+    const ref = paseo.agents.ref(record.backingAgentId) as AgentHandle & {
+      cancel?: () => Promise<unknown>;
+      abort?: () => Promise<unknown>;
+    };
+    if (typeof ref.cancel === "function") {
+      await ref.cancel();
+    } else if (typeof ref.abort === "function") {
+      await ref.abort();
+    }
+  } catch {
+    // Ignore if provider doesn't support cancel.
+  }
+}

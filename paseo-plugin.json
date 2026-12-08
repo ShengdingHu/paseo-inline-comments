@@ -1,0 +1,15 @@
+{
+  "id": "paseo-inline-comments",
+  "name": "Inline Comments",
+  "description": "Feishu-style inline comments on chat sentences: select text to comment, collapse to a subtle underline, hover to expand a sidebar where the model replies as the author with full prior context.",
+  "translations": {
+    "zh-CN": {
+      "name": "划词评论",
+      "description": "像飞书文档一样对对话中的任意句子划词评论：平时收起为一句下划线，鼠标悬停显示展开按钮，点开侧边栏即可看模型带前文上下文以作者身份自动回复，并在评论下方继续追问。"
+    }
+  },
+  "media": [],
+  "requirements": {
+    "paseo": ">=0.18.0"
+  }
+}

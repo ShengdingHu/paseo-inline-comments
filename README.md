@@ -1,15 +1,18 @@
-# paseo-inline-comments
+# Inline Comments (`paseo-inline-comments`)
 
-Feishu-style inline comments for [Paseo](https://paseo.sh): highlight any sentence in a chat message, leave a comment, and discuss it with the model acting as the document author — without interrupting or cluttering the main session.
+Feishu Docs / Google Docs-style inline margin comments for [Paseo](https://paseo.sh): highlight any sentence in a chat message, leave a comment, and discuss it with the model acting as the document author without interrupting or cluttering the main session.
+
+![Inline Comments Preview](assets/screenshot.png)
 
 ## Features
 
-- **Highlight to comment**: Select any sentence in a chat message and click `💬 评论` (or press `C`) aligned beside Paseo's native selection bar.
-- **Subtle underline when collapsed**: Commented sentences stay permanently marked with a subtle amber underline (dashed while the author is replying).
-- **Hover to expand in-place**: Hover any underlined sentence to preview and expand a compact floating comment card anchored right next to the chat column — no separate page or tab.
-- **Independent author session with prior context**: Each comment runs in its own background Paseo session seeded with the main conversation up to that paragraph, so you can ask follow-ups in place without interrupting the main session.
-- **LaTeX math support**: Integrates with `advanced-markdown` (`advanced-markdown.math.render`) when installed to render inline and display LaTeX formulas inside comment replies.
+- **Highlight to comment**: Select any sentence in a chat message and click the comment icon (or press `C`) aligned beside Paseo's native selection toolbar.
+- **Subtle underline when collapsed**: Commented sentences stay permanently marked with a subtle amber underline (dashed while the author is replying) until deleted.
+- **Multi-card margin stacking**: Click or hover any underlined sentence to open floating comment cards right beside the chat column. Multiple cards can stay open at once and automatically push overlapping cards up or down.
+- **Independent author session with prior context**: Each comment runs in its own background Paseo session seeded with the main conversation up to that paragraph, supporting multi-turn follow-ups without interrupting the main session.
 - **Promote to Fork Session (`⑂`)**: Turn any comment thread into a visible child Fork session in Paseo's sidebar with one click, carrying both the prior context and the comment discussion.
+- **LaTeX math & light/dark themes**: Integrates with `advanced-markdown` (`advanced-markdown.math.render`) when installed to render inline and display LaTeX formulas using the active Paseo theme foreground color.
+- **Web, Desktop & Mobile + auto EN/ZH UI**: Uses inline margin cards on desktop/web and a native bottom sheet from the composer icon on Paseo iOS/Android, with automatic English/Chinese locale detection.
 
 ## Installation
 

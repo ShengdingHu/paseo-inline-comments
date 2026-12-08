@@ -683,18 +683,23 @@ export function installInlineCommentOverlay(
   let renderedAnchors: RenderedAnchor[] = [];
   let layoutFrame: number | null = null;
 
-  // Floating Feishu-style right sidebar drawer state (never opens a separate page!)
-  let drawerEl: DomElement | null = null;
+  // Floating Feishu-style multi-card margin stack state (never opens a separate page!)
+  interface OpenCardState {
+    commentId: string;
+    el: DomElement;
+    thread: CommentThreadPayload | null;
+    loading: boolean;
+    sending: boolean;
+    error: string | null;
+    draftValue: string;
+    lastRenderSig: string;
+    pollTimer: ReturnType<typeof setInterval> | null;
+  }
+
   let drawerMainAgentId: string | null = null;
-  let drawerCommentId: string | null = null;
-  let drawerFilter: "open" | "resolved" = "open";
-  let drawerThread: CommentThreadPayload | null = null;
-  let drawerLoading = false;
-  let drawerSending = false;
-  let drawerError: string | null = null;
-  let drawerPollTimer: ReturnType<typeof setInterval> | null = null;
-  let drawerDraftValue = "";
-  let lastDrawerRenderSig = "";
+  let focusedCardId: string | null = null;
+  const openCards = new Map<string, OpenCardState>();
+  let emptyDrawerEl: DomElement | null = null;
 
   const clearHoverTimer = () => {
     if (hoverHideTimer !== null) {
@@ -728,22 +733,41 @@ export function installInlineCommentOverlay(
     }, 220);
   };
 
-  const stopDrawerPolling = () => {
-    if (drawerPollTimer !== null) {
-      clearInterval(drawerPollTimer);
-      drawerPollTimer = null;
+  const stopCardPolling = (card: OpenCardState) => {
+    if (card.pollTimer !== null) {
+      clearInterval(card.pollTimer);
+      card.pollTimer = null;
     }
   };
 
+  const closeCard = (commentId: string) => {
+    const card = openCards.get(commentId);
+    if (!card) return;
+    stopCardPolling(card);
+    card.el.remove();
+    openCards.delete(commentId);
+    if (focusedCardId === commentId) {
+      const remaining = [...openCards.keys()];
+      focusedCardId = remaining[remaining.length - 1] ?? null;
+    }
+    if (openCards.size === 0) {
+      drawerMainAgentId = null;
+    } else {
+      layoutOpenCards();
+    }
+    scheduleRelayout();
+  };
+
   const closeDrawer = () => {
-    stopDrawerPolling();
-    drawerEl?.remove();
-    drawerEl = null;
-    drawerCommentId = null;
-    drawerThread = null;
-    drawerError = null;
-    drawerDraftValue = "";
-    lastDrawerRenderSig = "";
+    for (const card of openCards.values()) {
+      stopCardPolling(card);
+      card.el.remove();
+    }
+    openCards.clear();
+    emptyDrawerEl?.remove();
+    emptyDrawerEl = null;
+    drawerMainAgentId = null;
+    focusedCardId = null;
     scheduleRelayout();
   };
 
@@ -768,24 +792,22 @@ export function installInlineCommentOverlay(
 
   /* ---------------- Data Loading ---------------- */
 
-  const drawerRenderSignature = (
-    allComments: CommentView[],
-    activeComment: CommentView | null,
+  const cardRenderSignature = (
+    card: OpenCardState,
+    comment: CommentView,
     msgs: CommentMessage[],
     isRunning: boolean,
   ): string => {
-    const mathCount =
-      drawerThread && activeComment && drawerThread.comment.id === activeComment.id
-        ? Object.keys(drawerThread.mathAssets).length
-        : 0;
+    const mathCount = card.thread ? Object.keys(card.thread.mathAssets).length : 0;
     return JSON.stringify([
-      allComments.map((c) => `${c.id}:${c.forkedAgentId ?? ""}`),
-      activeComment?.id ?? null,
+      comment.id,
+      comment.forkedAgentId ?? "",
+      focusedCardId === comment.id,
       msgs.map((m) => `${m.key}:${m.role}:${m.text.length}`),
       isRunning,
-      drawerLoading,
-      drawerSending,
-      drawerError,
+      card.loading,
+      card.sending,
+      card.error,
       mathCount,
     ]);
   };
@@ -800,9 +822,15 @@ export function installInlineCommentOverlay(
         if (disposed) return;
         commentsByAgent.set(agentId, list);
         scheduleRelayout();
-        if (drawerEl && drawerMainAgentId === agentId) {
-          // Only re-render if list membership or active metadata actually changed
-          renderDrawer({ skipIfUnchanged: true });
+        if (drawerMainAgentId === agentId && openCards.size > 0) {
+          for (const card of [...openCards.values()]) {
+            if (!list.some((c) => c.id === card.commentId)) {
+              closeCard(card.commentId);
+            } else {
+              renderCard(card, { skipIfUnchanged: true });
+            }
+          }
+          layoutOpenCards();
         }
       })
       .catch(() => {
@@ -822,28 +850,26 @@ export function installInlineCommentOverlay(
     }
   };
 
-  /* ---------------- Floating Feishu-Style Comment Drawer ---------------- */
+  /* ---------------- Floating Feishu-Style Multi-Card Margin Stack ---------------- */
 
-  const loadDrawerThread = async (commentId: string, silent = false) => {
-    if (disposed || drawerCommentId !== commentId) return;
+  const loadCardThread = async (commentId: string, silent = false) => {
+    const card = openCards.get(commentId);
+    if (disposed || !card) return;
     if (!silent) {
-      drawerLoading = true;
-      drawerError = null;
-      renderDrawer();
+      card.loading = true;
+      card.error = null;
+      renderCard(card);
     }
     try {
-      const payload = await bridge.getThread(commentId, resolveForegroundHex(drawerEl));
-      if (disposed || drawerCommentId !== commentId) return;
-      const prevMsgCount =
-        drawerThread && drawerThread.comment.id === commentId
-          ? drawerThread.messages.length
-          : 0;
+      const payload = await bridge.getThread(commentId, resolveForegroundHex(card.el));
+      if (disposed || openCards.get(commentId) !== card) return;
+      const prevMsgCount = card.thread ? card.thread.messages.length : 0;
       const hadNewContent =
         payload.messages.length !== prevMsgCount ||
-        payload.running !== Boolean(drawerThread?.running);
-      drawerThread = payload;
-      drawerLoading = false;
-      drawerError = null;
+        payload.running !== Boolean(card.thread?.running);
+      card.thread = payload;
+      card.loading = false;
+      card.error = null;
       // Keep list cache in sync
       const list = commentsByAgent.get(payload.comment.mainAgentId) ?? [];
       const exists = list.some((c) => c.id === payload.comment.id);
@@ -852,72 +878,301 @@ export function installInlineCommentOverlay(
         : [...list, payload.comment];
       commentsByAgent.set(payload.comment.mainAgentId, nextList);
       scheduleRelayout();
-      // Preserve user's scroll position when reading long replies; only stick to bottom if already near bottom
-      renderDrawer({
+      renderCard(card, {
         scrollMode: !silent ? "keep" : hadNewContent ? "follow-bottom" : "keep",
         skipIfUnchanged: silent,
       });
 
-      // Poll fast while the independent background author session is streaming/thinking
       if (payload.running) {
-        if (drawerPollTimer === null) {
-          drawerPollTimer = setInterval(() => {
-            if (drawerCommentId) void loadDrawerThread(drawerCommentId, true);
+        if (card.pollTimer === null) {
+          card.pollTimer = setInterval(() => {
+            if (openCards.has(commentId)) void loadCardThread(commentId, true);
           }, 1200);
         }
       } else {
-        stopDrawerPolling();
+        stopCardPolling(card);
       }
     } catch (err) {
-      if (disposed || drawerCommentId !== commentId) return;
-      drawerLoading = false;
-      drawerError = err instanceof Error ? err.message : "加载评论失败";
-      renderDrawer();
+      if (disposed || openCards.get(commentId) !== card) return;
+      card.loading = false;
+      card.error = err instanceof Error ? err.message : "加载评论失败";
+      renderCard(card);
     }
   };
 
-  const positionDrawer = () => {
-    if (!drawerEl) return;
+  /**
+   * Position all open comment cards in the right-side margin next to the chat column.
+   * Feishu/Google Docs collision layout:
+   * - If enough vertical room exists, all open cards stay visible without overlapping.
+   * - Focused card keeps priority closest to its annotated sentence; older/neighboring cards
+   *   are pushed upward or downward around it so nothing overlaps.
+   */
+  const layoutOpenCards = () => {
     const margin = 12;
+    const gap = 10;
     const desiredWidth = 370;
     const maxW = Math.max(280, window.innerWidth - margin * 2);
-    const width = Math.min(desiredWidth, maxW);
-    const pane = findChatPaneRect(drawerMainAgentId, drawerCommentId, renderedAnchors, bridge);
-    const anchorEntry = drawerCommentId
-      ? renderedAnchors.find((item) => item.comment.id === drawerCommentId) ?? null
-      : null;
+    const fallbackWidth = Math.min(desiredWidth, maxW);
+    const pane = findChatPaneRect(drawerMainAgentId, focusedCardId, renderedAnchors, bridge);
 
     let left: number;
+    let width: number;
     if (pane) {
       const spaceRight = window.innerWidth - pane.right - margin;
       if (spaceRight >= 280) {
-        const fitWidth = Math.min(desiredWidth, Math.max(280, Math.floor(spaceRight - 8)));
-        drawerEl.style.width = `${fitWidth}px`;
+        width = Math.min(desiredWidth, Math.max(280, Math.floor(spaceRight - 8)));
         left = Math.round(pane.right + 8);
       } else {
-        drawerEl.style.width = `${width}px`;
+        width = fallbackWidth;
         left = Math.max(margin, Math.round(pane.right - width - 12));
       }
     } else {
-      drawerEl.style.width = `${width}px`;
+      width = fallbackWidth;
       left = Math.max(margin, window.innerWidth - width - margin);
     }
 
-    const maxH = Math.min(640, window.innerHeight - margin * 2);
-    drawerEl.style.maxHeight = `${maxH}px`;
-    const actualH = drawerEl.offsetHeight || 260;
-
-    // Align vertically near the annotated sentence (like Feishu Docs), clamped inside viewport
-    let top = pane ? Math.max(margin, Math.round(pane.top + 16)) : margin + 24;
-    if (anchorEntry) {
-      top = Math.round(anchorEntry.bounds.top - 12);
+    if (emptyDrawerEl) {
+      emptyDrawerEl.style.width = `${width}px`;
+      emptyDrawerEl.style.left = `${left}px`;
+      emptyDrawerEl.style.top = `${pane ? Math.max(margin, Math.round(pane.top + 16)) : margin + 24}px`;
+      emptyDrawerEl.style.right = "auto";
+      emptyDrawerEl.style.bottom = "auto";
     }
-    top = Math.max(margin, Math.min(top, window.innerHeight - actualH - margin));
 
-    drawerEl.style.left = `${left}px`;
-    drawerEl.style.right = "auto";
-    drawerEl.style.top = `${top}px`;
-    drawerEl.style.bottom = "auto";
+    if (openCards.size === 0) return;
+
+    const allComments = drawerMainAgentId ? commentsByAgent.get(drawerMainAgentId) ?? [] : [];
+    const multi = openCards.size > 1;
+    const availH = Math.max(240, window.innerHeight - margin * 2);
+    const focusMaxH = multi ? Math.min(480, Math.floor(availH * 0.65)) : Math.min(640, availH);
+    const otherMaxH = Math.min(300, Math.floor(availH * 0.42));
+
+    interface LayoutItem {
+      card: OpenCardState;
+      idealY: number;
+      createdAt: number;
+      h: number;
+    }
+
+    const items: LayoutItem[] = [];
+    for (const card of openCards.values()) {
+      const isFocused = card.commentId === focusedCardId;
+      const maxH = isFocused ? focusMaxH : otherMaxH;
+      card.el.style.width = `${width}px`;
+      card.el.style.left = `${left}px`;
+      card.el.style.right = "auto";
+      card.el.style.bottom = "auto";
+      card.el.style.maxHeight = `${maxH}px`;
+      card.el.style.zIndex = isFocused ? "2147483160" : "2147483150";
+      card.el.style.borderColor = isFocused
+        ? "var(--colors-border-accent, rgba(245, 158, 11, 0.55))"
+        : "var(--colors-border, rgba(128, 128, 128, 0.25))";
+
+      const anchor = renderedAnchors.find((a) => a.comment.id === card.commentId);
+      const meta = card.thread?.comment ?? allComments.find((c) => c.id === card.commentId);
+      const fallbackTop = pane ? Math.max(margin, Math.round(pane.top + 16)) : margin + 24;
+      const idealY = anchor ? Math.round(anchor.bounds.top - 10) : fallbackTop;
+      const h = card.el.offsetHeight || 200;
+      items.push({ card, idealY, createdAt: meta?.createdAt ?? 0, h });
+    }
+
+    items.sort((a, b) => a.idealY - b.idealY || a.createdAt - b.createdAt);
+
+    const k = items.length;
+    const topBound = margin;
+    const bottomBound = window.innerHeight - margin;
+    const y = new Array<number>(k).fill(topBound);
+
+    let focusIdx = items.findIndex((it) => it.card.commentId === focusedCardId);
+    if (focusIdx < 0) focusIdx = k - 1;
+
+    // 1. Place focused card closest to its sentence, clamped inside viewport
+    y[focusIdx] = Math.max(
+      topBound,
+      Math.min(items[focusIdx].idealY, bottomBound - items[focusIdx].h),
+    );
+
+    // 2. Push older/upper cards upward so they don't overlap
+    for (let i = focusIdx - 1; i >= 0; i -= 1) {
+      const maxTop = y[i + 1] - gap - items[i].h;
+      y[i] = Math.min(items[i].idealY, maxTop);
+    }
+
+    // 3. Push lower cards downward so they don't overlap
+    for (let i = focusIdx + 1; i < k; i -= 1) {
+      const minTop = y[i - 1] + items[i - 1].h + gap;
+      y[i] = Math.max(items[i].idealY, minTop);
+    }
+
+    // 4. Use spare viewport space on the opposite side so as many cards as possible stay visible
+    const totalHeight = items.reduce((sum, it) => sum + it.h, 0) + (k - 1) * gap;
+    if (totalHeight <= availH) {
+      if (y[0] < topBound) {
+        y[0] = topBound;
+        for (let i = 1; i < k; i += 1) {
+          y[i] = Math.max(y[i], y[i - 1] + items[i - 1].h + gap);
+        }
+      }
+      if (y[k - 1] + items[k - 1].h > bottomBound) {
+        y[k - 1] = bottomBound - items[k - 1].h;
+        for (let i = k - 2; i >= 0; i -= 1) {
+          y[i] = Math.min(y[i], y[i + 1] - gap - items[i].h);
+        }
+      }
+    } else {
+      // Not enough room for all cards: still reclaim unused gap on the opposite side if any
+      if (y[0] < topBound && y[k - 1] + items[k - 1].h < bottomBound) {
+        const shift = Math.min(topBound - y[0], bottomBound - (y[k - 1] + items[k - 1].h));
+        for (let i = 0; i < k; i += 1) y[i] += shift;
+      } else if (y[k - 1] + items[k - 1].h > bottomBound && y[0] > topBound) {
+        const shift = Math.min(y[k - 1] + items[k - 1].h - bottomBound, y[0] - topBound);
+        for (let i = 0; i < k; i += 1) y[i] -= shift;
+      }
+    }
+
+    for (let i = 0; i < k; i += 1) {
+      items[i].card.el.style.top = `${Math.round(y[i])}px`;
+    }
+  };
+
+  const createCardElement = (commentId: string): DomElement => {
+    const panel = document.createElement("div");
+    panel.setAttribute(UI_ROOT_ATTR, "drawer");
+    Object.assign(panel.style, {
+      position: "fixed",
+      top: "24px",
+      left: "12px",
+      width: "370px",
+      maxWidth: "calc(100vw - 24px)",
+      maxHeight: "min(640px, calc(100vh - 24px))",
+      zIndex: "2147483150",
+      display: "flex",
+      flexDirection: "column",
+      borderRadius: "12px",
+      border: "1px solid var(--colors-border-accent, rgba(245, 158, 11, 0.35))",
+      background: "var(--colors-popover, #18181b)",
+      color: "var(--colors-foreground, #f4f4f5)",
+      boxShadow: "0 10px 30px rgba(0, 0, 0, 0.28)",
+      font: "13px/1.5 system-ui, -apple-system, sans-serif",
+      overflow: "hidden",
+      transition: "border-color 120ms ease, box-shadow 120ms ease",
+    });
+    panel.addEventListener("mousedown", (e) => {
+      e.stopPropagation();
+      if (focusedCardId !== commentId) {
+        focusedCardId = commentId;
+        layoutOpenCards();
+        scheduleRelayout();
+      }
+    });
+    panel.addEventListener("mouseup", (e) => e.stopPropagation());
+    panel.addEventListener("click", (e) => {
+      e.stopPropagation();
+      const el = e.target as DomElement | null;
+      const link = el && typeof el.closest === "function" ? el.closest("[data-copy-path]") : null;
+      const copyPath = link?.getAttribute("data-copy-path");
+      if (copyPath) {
+        const nav = (globalThis as { navigator?: { clipboard?: { writeText?(t: string): Promise<void> } } }).navigator;
+        if (nav?.clipboard?.writeText) {
+          void nav.clipboard.writeText(copyPath).then(() => showToast("已复制文件路径")).catch(() => {});
+        }
+      }
+    });
+    document.body.appendChild(panel);
+    return panel;
+  };
+
+  const openSingleCard = (mainAgentId: string, commentId: string) => {
+    emptyDrawerEl?.remove();
+    emptyDrawerEl = null;
+
+    if (drawerMainAgentId && drawerMainAgentId !== mainAgentId) {
+      closeDrawer();
+    }
+    drawerMainAgentId = mainAgentId;
+    focusedCardId = commentId;
+
+    let card = openCards.get(commentId);
+    if (!card) {
+      card = {
+        commentId,
+        el: createCardElement(commentId),
+        thread: null,
+        loading: false,
+        sending: false,
+        error: null,
+        draftValue: "",
+        lastRenderSig: "",
+        pollTimer: null,
+      };
+      openCards.set(commentId, card);
+      renderCard(card);
+      void loadCardThread(commentId);
+    } else {
+      renderCard(card, { skipIfUnchanged: true });
+      void loadCardThread(commentId, true);
+    }
+    layoutOpenCards();
+    scheduleRelayout();
+  };
+
+  const showEmptyDrawer = (mainAgentId: string) => {
+    drawerMainAgentId = mainAgentId;
+    if (!emptyDrawerEl) {
+      const panel = document.createElement("div");
+      panel.setAttribute(UI_ROOT_ATTR, "drawer");
+      Object.assign(panel.style, {
+        position: "fixed",
+        top: "24px",
+        left: "12px",
+        width: "340px",
+        zIndex: "2147483150",
+        display: "flex",
+        flexDirection: "column",
+        borderRadius: "12px",
+        border: "1px solid var(--colors-border, rgba(128,128,128,0.25))",
+        background: "var(--colors-popover, #18181b)",
+        color: "var(--colors-foreground, #f4f4f5)",
+        boxShadow: "0 10px 30px rgba(0, 0, 0, 0.25)",
+        font: "13px/1.5 system-ui, -apple-system, sans-serif",
+        overflow: "hidden",
+      });
+      panel.addEventListener("mousedown", (e) => e.stopPropagation());
+      panel.addEventListener("click", (e) => e.stopPropagation());
+
+      const hdr = document.createElement("div");
+      Object.assign(hdr.style, {
+        display: "flex",
+        alignItems: "center",
+        justifyContent: "space-between",
+        padding: "10px 12px",
+        borderBottom: "1px solid var(--colors-border, rgba(128,128,128,0.18))",
+      });
+      const ttl = document.createElement("span");
+      ttl.textContent = "划词评论";
+      Object.assign(ttl.style, { fontSize: "12.5px", fontWeight: "600" });
+      hdr.appendChild(ttl);
+      const cls = document.createElement("div");
+      cls.setAttribute("role", "button");
+      cls.textContent = "✕";
+      Object.assign(cls.style, { cursor: "pointer", padding: "2px 6px", fontSize: "12px" });
+      cls.addEventListener("click", () => closeDrawer());
+      hdr.appendChild(cls);
+      panel.appendChild(hdr);
+
+      const txt = document.createElement("div");
+      txt.textContent = "在左侧对话中选中任意一句话，点击「💬 评论」（或按 C 键）即可发起评论。";
+      Object.assign(txt.style, {
+        padding: "16px 14px",
+        fontSize: "12.5px",
+        lineHeight: "1.6",
+        color: "var(--colors-foreground-muted, #71717a)",
+      });
+      panel.appendChild(txt);
+      document.body.appendChild(panel);
+      emptyDrawerEl = panel;
+    }
+    layoutOpenCards();
   };
 
   const openDrawer = (mainAgentId?: string, commentId?: string) => {
@@ -930,120 +1185,71 @@ export function installInlineCommentOverlay(
       bridge.resolveFallbackAgentId();
     if (!resolvedAgentId) return;
 
-    drawerMainAgentId = resolvedAgentId;
-    const list = commentsByAgent.get(resolvedAgentId) ?? [];
     if (commentId) {
-      const target = list.find((c) => c.id === commentId);
-      if (target?.status === "resolved") drawerFilter = "resolved";
-      else drawerFilter = "open";
-      drawerCommentId = commentId;
-    } else if (!drawerCommentId || !list.some((c) => c.id === drawerCommentId)) {
-      const firstOpen = list.find((c) => c.status === "open") ?? list[0] ?? null;
-      drawerCommentId = firstOpen?.id ?? null;
+      openSingleCard(resolvedAgentId, commentId);
+      fetchForAgent(resolvedAgentId, true);
+      return;
     }
 
-    if (!drawerEl) {
-      const panel = document.createElement("div");
-      panel.setAttribute(UI_ROOT_ATTR, "drawer");
-      Object.assign(panel.style, {
-        position: "fixed",
-        top: "24px",
-        left: "12px",
-        width: "370px",
-        maxWidth: "calc(100vw - 24px)",
-        maxHeight: "min(640px, calc(100vh - 24px))",
-        zIndex: "2147483150",
-        display: "flex",
-        flexDirection: "column",
-        borderRadius: "12px",
-        border: "1px solid var(--colors-border-accent, rgba(245, 158, 11, 0.3))",
-        background: "var(--colors-popover, #18181b)",
-        color: "var(--colors-foreground, #f4f4f5)",
-        boxShadow: "0 12px 36px rgba(0, 0, 0, 0.42)",
-        font: "13px/1.5 system-ui, -apple-system, sans-serif",
-        overflow: "hidden",
-      });
-      panel.addEventListener("mousedown", (e) => e.stopPropagation());
-      panel.addEventListener("mouseup", (e) => e.stopPropagation());
-      panel.addEventListener("click", (e) => {
-        e.stopPropagation();
-        const el = e.target as DomElement | null;
-        const link = el && typeof el.closest === "function" ? el.closest("[data-copy-path]") : null;
-        const copyPath = link?.getAttribute("data-copy-path");
-        if (copyPath) {
-          const nav = (globalThis as { navigator?: { clipboard?: { writeText?(t: string): Promise<void> } } }).navigator;
-          if (nav?.clipboard?.writeText) {
-            void nav.clipboard.writeText(copyPath).then(() => showToast("已复制文件路径")).catch(() => {});
-          }
-        }
-      });
-      document.body.appendChild(panel);
-      drawerEl = panel;
+    // Clicked the bottom "评论" pill without a specific comment: toggle open all (up to 6) / close all
+    const list = commentsByAgent.get(resolvedAgentId) ?? [];
+    if (list.length === 0) {
+      showEmptyDrawer(resolvedAgentId);
+      fetchForAgent(resolvedAgentId, true);
+      return;
     }
-
-    renderDrawer();
-    positionDrawer();
+    if (drawerMainAgentId === resolvedAgentId && openCards.size >= Math.min(list.length, 6)) {
+      closeDrawer();
+      return;
+    }
+    const toOpen = list.slice(-6);
+    for (const c of toOpen) {
+      openSingleCard(resolvedAgentId, c.id);
+    }
     fetchForAgent(resolvedAgentId, true);
-    if (drawerCommentId) {
-      void loadDrawerThread(drawerCommentId);
-    }
-    scheduleRelayout();
   };
 
-  const renderDrawer = (options?: {
-    scrollMode?: "keep" | "follow-bottom" | "bottom";
-    skipIfUnchanged?: boolean;
-  }) => {
-    if (!drawerEl || !drawerMainAgentId) return;
+  const renderCard = (
+    card: OpenCardState,
+    options?: {
+      scrollMode?: "keep" | "follow-bottom" | "bottom";
+      skipIfUnchanged?: boolean;
+    },
+  ) => {
+    if (!drawerMainAgentId) return;
 
     const scrollMode = options?.scrollMode ?? "keep";
     const skipIfUnchanged = options?.skipIfUnchanged ?? false;
 
-    const existingInput = drawerEl.querySelector("textarea") as unknown as DomTextArea | null;
+    const existingInput = card.el.querySelector("textarea") as unknown as DomTextArea | null;
     const hadFocus = existingInput && document.activeElement === existingInput;
-    if (existingInput) drawerDraftValue = existingInput.value;
+    if (existingInput) card.draftValue = existingInput.value;
 
-    const existingBody = drawerEl.querySelector('[data-drawer-body="1"]');
+    const existingBody = card.el.querySelector('[data-drawer-body="1"]');
     const prevScrollTop = existingBody ? existingBody.scrollTop : 0;
     const wasAtBottom = existingBody
       ? existingBody.scrollHeight - existingBody.scrollTop - existingBody.clientHeight <= 36
       : true;
 
     const allComments = commentsByAgent.get(drawerMainAgentId) ?? [];
-    const visibleList = allComments;
-
-    if (drawerCommentId && !allComments.some((c) => c.id === drawerCommentId)) {
-      drawerCommentId = visibleList[0]?.id ?? null;
-      drawerThread = null;
-    }
-    if (!drawerCommentId && visibleList.length > 0) {
-      drawerCommentId = visibleList[0].id;
-      void loadDrawerThread(drawerCommentId);
-    }
-
     const activeComment =
-      (drawerThread && drawerThread.comment.id === drawerCommentId
-        ? drawerThread.comment
-        : allComments.find((c) => c.id === drawerCommentId)) ?? null;
+      card.thread?.comment ?? allComments.find((c) => c.id === card.commentId) ?? null;
+    if (!activeComment) return;
 
-    const msgs = activeComment
-      ? drawerThread && drawerThread.comment.id === activeComment.id
-        ? drawerThread.messages
-        : [{ key: "init", role: "user" as const, text: activeComment.initialComment }]
-      : [];
-    const isRunning = activeComment
-      ? drawerThread && drawerThread.comment.id === activeComment.id
-        ? drawerThread.running
-        : activeComment.runtimeStatus === "running"
-      : false;
+    const msgs = card.thread
+      ? card.thread.messages
+      : [{ key: "init", role: "user" as const, text: activeComment.initialComment }];
+    const isRunning = card.thread
+      ? card.thread.running
+      : activeComment.runtimeStatus === "running";
 
-    const sig = drawerRenderSignature(allComments, activeComment, msgs, isRunning);
-    if (skipIfUnchanged && sig === lastDrawerRenderSig) {
+    const sig = cardRenderSignature(card, activeComment, msgs, isRunning);
+    if (skipIfUnchanged && sig === card.lastRenderSig) {
       return;
     }
-    lastDrawerRenderSig = sig;
+    card.lastRenderSig = sig;
 
-    drawerEl.innerHTML = "";
+    card.el.innerHTML = "";
 
     const makeIconBtn = (
       label: string,
@@ -1083,36 +1289,6 @@ export function installInlineCommentOverlay(
       return btn;
     };
 
-    // Empty state
-    if (!activeComment) {
-      const emptyHeader = document.createElement("div");
-      Object.assign(emptyHeader.style, {
-        display: "flex",
-        alignItems: "center",
-        justifyContent: "space-between",
-        padding: "10px 12px",
-        borderBottom: "1px solid var(--colors-border, rgba(255,255,255,0.08))",
-      });
-      const titleEl = document.createElement("span");
-      titleEl.textContent = "划词评论";
-      Object.assign(titleEl.style, { fontSize: "12.5px", fontWeight: "600" });
-      emptyHeader.appendChild(titleEl);
-      emptyHeader.appendChild(makeIconBtn("✕", "关闭", closeDrawer));
-      drawerEl.appendChild(emptyHeader);
-
-      const empty = document.createElement("div");
-      Object.assign(empty.style, {
-        padding: "20px 14px",
-        fontSize: "12.5px",
-        lineHeight: "1.6",
-        color: "var(--colors-foreground-muted, #a1a1aa)",
-      });
-      empty.textContent = "在左侧对话中选中任意一句话，点击「💬 评论」（或按 C 键）即可发起评论。";
-      drawerEl.appendChild(empty);
-      positionDrawer();
-      return;
-    }
-
     // 1. Single compact top bar: quoted sentence + minimal inline actions
     const topBar = document.createElement("div");
     Object.assign(topBar.style, {
@@ -1120,7 +1296,7 @@ export function installInlineCommentOverlay(
       alignItems: "flex-start",
       justifyContent: "space-between",
       gap: "8px",
-      padding: "10px 10px 9px 12px",
+      padding: "9px 10px 8px 12px",
       borderBottom: "1px solid var(--colors-border, rgba(128,128,128,0.18))",
       background: "var(--colors-surface1, rgba(128,128,128,0.05))",
       flexShrink: "0",
@@ -1151,39 +1327,12 @@ export function installInlineCommentOverlay(
       flexShrink: "0",
     });
 
-    // Subtle pager only when multiple comments exist (takes zero extra rows)
-    const activeIdx = visibleList.findIndex((c) => c.id === activeComment.id);
-    if (visibleList.length > 1 && activeIdx >= 0) {
-      const switchTo = (nextIdx: number) => {
-        const target = visibleList[(nextIdx + visibleList.length) % visibleList.length];
-        if (!target) return;
-        drawerCommentId = target.id;
-        drawerThread = null;
-        renderDrawer();
-        void loadDrawerThread(target.id);
-        scrollToAndFlashAnchor(target.id);
-      };
-      actions.appendChild(makeIconBtn("‹", "上一条评论", () => switchTo(activeIdx - 1)));
-      const idxLabel = document.createElement("span");
-      idxLabel.textContent = `${activeIdx + 1}/${visibleList.length}`;
-      Object.assign(idxLabel.style, {
-        fontSize: "11px",
-        color: "var(--colors-foreground-muted, #a1a1aa)",
-        padding: "0 2px",
-        userSelect: "none",
-      });
-      actions.appendChild(idxLabel);
-      actions.appendChild(makeIconBtn("›", "下一条评论", () => switchTo(activeIdx + 1)));
-    }
-
-    // Helper to jump to a forked session (via Paseo workspaceLayout / deep link / sidebar DOM click)
     const jumpToForkedSession = async (targetAgentId: string, targetWorkspaceId: string) => {
       const ok = await bridge.openAgent(targetAgentId, targetWorkspaceId);
       if (ok) {
         closeDrawer();
         return;
       }
-      // Fallback: look for the forked session row or tab in Paseo's DOM and click it
       const tab = document.querySelector(`[data-testid="workspace-tab-agent_${targetAgentId}"]`);
       if (tab && typeof (tab as unknown as { click?: () => void }).click === "function") {
         (tab as unknown as { click: () => void }).click();
@@ -1199,7 +1348,7 @@ export function installInlineCommentOverlay(
       showToast("已在左侧边栏展开，请从左侧会话列表打开");
     };
 
-    // Fork button: create a visible sidebar Fork session, or jump straight to it if already forked
+    // Fork button
     let forking = false;
     const isForked = Boolean(activeComment.forkedAgentId);
     const forkBtn = makeIconBtn(
@@ -1216,7 +1365,7 @@ export function installInlineCommentOverlay(
         forking = true;
         void bridge
           .forkComment(activeComment.id)
-          .then(async (res) => {
+          .then((res) => {
             forking = false;
             const ownerId = activeComment.mainAgentId;
             const list = commentsByAgent.get(ownerId) ?? [];
@@ -1226,21 +1375,21 @@ export function installInlineCommentOverlay(
                 c.id === activeComment.id ? { ...c, forkedAgentId: res.agentId } : c,
               ),
             );
-            if (drawerThread?.comment.id === activeComment.id) {
-              drawerThread = {
-                ...drawerThread,
+            if (card.thread) {
+              card.thread = {
+                ...card.thread,
                 running: false,
-                comment: { ...drawerThread.comment, forkedAgentId: res.agentId },
+                comment: { ...card.thread.comment, forkedAgentId: res.agentId },
               };
             }
-            stopDrawerPolling();
+            stopCardPolling(card);
             showToast(res.created ? "已创建 Fork 会话" : "已关联到 Fork 会话");
-            renderDrawer();
+            renderCard(card);
           })
           .catch((err) => {
             forking = false;
-            drawerError = err instanceof Error ? err.message : "创建 Fork 会话失败";
-            renderDrawer();
+            card.error = err instanceof Error ? err.message : "创建 Fork 会话失败";
+            renderCard(card);
           });
       },
       "#3b82f6",
@@ -1251,9 +1400,9 @@ export function installInlineCommentOverlay(
     }
     actions.appendChild(forkBtn);
 
-    // Confirm button: closes the floating card while keeping the underline permanently
+    // Confirm button: closes only THIS card while keeping the underline and other open cards
     actions.appendChild(
-      makeIconBtn("✓", "确认收起（保留划线）", closeDrawer, "#22c55e"),
+      makeIconBtn("✓", "确认收起（保留划线）", () => closeCard(activeComment.id), "#22c55e"),
     );
 
     // Delete button: permanently removes this comment and its underline
@@ -1269,8 +1418,7 @@ export function installInlineCommentOverlay(
             .then(() => {
               const list = (commentsByAgent.get(ownerId) ?? []).filter((c) => c.id !== deletingId);
               commentsByAgent.set(ownerId, list);
-              scheduleRelayout();
-              closeDrawer();
+              closeCard(deletingId);
             })
             .catch(() => {});
         },
@@ -1278,14 +1426,14 @@ export function installInlineCommentOverlay(
       ),
     );
     topBar.appendChild(actions);
-    drawerEl.appendChild(topBar);
+    card.el.appendChild(topBar);
 
-    // 2. If this comment has already been forked into a real sidebar session, show a clean redirect card
+    // 2. If already forked, show redirect notice
     if (activeComment.forkedAgentId) {
       const forkedId = activeComment.forkedAgentId;
       const forkedBox = document.createElement("div");
       Object.assign(forkedBox.style, {
-        padding: "18px 14px",
+        padding: "16px 14px",
         display: "flex",
         flexDirection: "column",
         alignItems: "center",
@@ -1326,19 +1474,19 @@ export function installInlineCommentOverlay(
       });
       forkedBox.appendChild(jumpBtn);
 
-      drawerEl.appendChild(forkedBox);
-      positionDrawer();
+      card.el.appendChild(forkedBox);
+      layoutOpenCards();
       return;
     }
 
-    // 2. Threaded messages (user comment + author reply + follow-ups)
+    // 2. Threaded messages
     const body = document.createElement("div");
     body.setAttribute("data-drawer-body", "1");
     Object.assign(body.style, {
       flex: "1 1 auto",
-      minHeight: "60px",
+      minHeight: "56px",
       overflowY: "auto",
-      padding: "11px 12px",
+      padding: "10px 12px",
       display: "flex",
       flexDirection: "column",
       gap: "10px",
@@ -1361,7 +1509,7 @@ export function installInlineCommentOverlay(
       Object.assign(badge.style, {
         fontSize: "11px",
         fontWeight: "600",
-        color: isErr ? "#ef4444" : isAuthor ? "#f59e0b" : "var(--colors-foreground-muted, #a1a1aa)",
+        color: isErr ? "#ef4444" : isAuthor ? "#f59e0b" : "var(--colors-foreground-muted, #71717a)",
       });
       row.appendChild(badge);
 
@@ -1369,16 +1517,12 @@ export function installInlineCommentOverlay(
       Object.assign(content.style, {
         fontSize: "13px",
         lineHeight: "1.55",
-        color: isErr ? "#ef4444" : "var(--colors-foreground, #f4f4f5)",
+        color: isErr ? "#ef4444" : "var(--colors-foreground)",
         wordBreak: "break-word",
         userSelect: "text",
       });
       if (isAuthor) {
-        const mathAssets =
-          drawerThread && drawerThread.comment.id === activeComment.id
-            ? drawerThread.mathAssets
-            : {};
-        content.innerHTML = renderRichMarkdown(msg.text, mathAssets);
+        content.innerHTML = renderRichMarkdown(msg.text, card.thread?.mathAssets ?? {});
       } else {
         content.textContent = msg.text;
         content.style.whiteSpace = "pre-wrap";
@@ -1396,24 +1540,24 @@ export function installInlineCommentOverlay(
         paddingLeft: "10px",
       });
       body.appendChild(thinking);
-    } else if (drawerLoading && msgs.length <= 1) {
+    } else if (card.loading && msgs.length <= 1) {
       const loadingEl = document.createElement("div");
       loadingEl.textContent = "加载中…";
       Object.assign(loadingEl.style, {
         fontSize: "12px",
-        color: "var(--colors-foreground-muted, #a1a1aa)",
+        color: "var(--colors-foreground-muted, #71717a)",
       });
       body.appendChild(loadingEl);
     }
 
-    if (drawerError) {
+    if (card.error) {
       const errEl = document.createElement("div");
-      errEl.textContent = drawerError;
+      errEl.textContent = card.error;
       Object.assign(errEl.style, { fontSize: "12px", color: "#ef4444" });
       body.appendChild(errEl);
     }
 
-    drawerEl.appendChild(body);
+    card.el.appendChild(body);
     if (scrollMode === "bottom" || (scrollMode === "follow-bottom" && wasAtBottom)) {
       body.scrollTop = body.scrollHeight;
     } else if (existingBody) {
@@ -1433,7 +1577,7 @@ export function installInlineCommentOverlay(
 
     const textarea = document.createElement("textarea") as unknown as DomTextArea;
     textarea.rows = 1;
-    textarea.value = drawerDraftValue;
+    textarea.value = card.draftValue;
     textarea.placeholder = "继续追问… (Enter 发送)";
     Object.assign(textarea.style, {
       flex: "1",
@@ -1451,57 +1595,57 @@ export function installInlineCommentOverlay(
       outline: "none",
     });
     textarea.addEventListener("input", () => {
-      drawerDraftValue = textarea.value;
+      card.draftValue = textarea.value;
     });
     footer.appendChild(textarea);
 
     const doReply = async () => {
-      if (drawerSending) return;
+      if (card.sending) return;
       const text = textarea.value.trim();
       if (!text) return;
-      drawerSending = true;
-      // Clear DOM textarea BEFORE renderDrawer(), otherwise renderDrawer() snapshots old textarea.value back!
+      card.sending = true;
       textarea.value = "";
-      drawerDraftValue = "";
-      drawerError = null;
-      if (drawerThread && drawerThread.comment.id === activeComment.id) {
-        drawerThread = {
-          ...drawerThread,
+      card.draftValue = "";
+      card.error = null;
+      focusedCardId = card.commentId;
+      if (card.thread) {
+        card.thread = {
+          ...card.thread,
           running: true,
           messages: [
-            ...drawerThread.messages,
+            ...card.thread.messages,
             { key: `opt:${Date.now()}`, role: "user", text },
           ],
         };
       }
-      renderDrawer({ scrollMode: "bottom" });
+      renderCard(card, { scrollMode: "bottom" });
       try {
         await bridge.replyComment(activeComment.id, text);
-        drawerSending = false;
-        void loadDrawerThread(activeComment.id, true);
-        if (drawerPollTimer === null) {
-          drawerPollTimer = setInterval(() => {
-            if (drawerCommentId) void loadDrawerThread(drawerCommentId, true);
+        card.sending = false;
+        void loadCardThread(activeComment.id, true);
+        if (card.pollTimer === null) {
+          card.pollTimer = setInterval(() => {
+            if (openCards.has(activeComment.id)) void loadCardThread(activeComment.id, true);
           }, 1200);
         }
       } catch (err) {
-        drawerSending = false;
-        const curInput = drawerEl?.querySelector("textarea") as unknown as DomTextArea | null;
+        card.sending = false;
+        const curInput = card.el.querySelector("textarea") as unknown as DomTextArea | null;
         if (curInput) curInput.value = text;
-        drawerDraftValue = text;
-        drawerError = err instanceof Error ? err.message : "发送失败";
-        renderDrawer();
+        card.draftValue = text;
+        card.error = err instanceof Error ? err.message : "发送失败";
+        renderCard(card);
       }
     };
 
     const actionBtn = document.createElement("div");
     actionBtn.setAttribute("role", "button");
-    actionBtn.textContent = isRunning ? "停止" : drawerSending ? "…" : "发送";
+    actionBtn.textContent = isRunning ? "停止" : card.sending ? "…" : "发送";
     Object.assign(actionBtn.style, {
       padding: "6px 10px",
       borderRadius: "7px",
-      background: isRunning ? "var(--colors-surface2, rgba(255,255,255,0.12))" : "#f59e0b",
-      color: isRunning ? "var(--colors-foreground, #f4f4f5)" : "#111827",
+      background: isRunning ? "var(--colors-surface2, rgba(128,128,128,0.18))" : "#f59e0b",
+      color: isRunning ? "var(--colors-foreground)" : "#111827",
       fontWeight: "600",
       fontSize: "12px",
       cursor: "pointer",
@@ -1511,7 +1655,7 @@ export function installInlineCommentOverlay(
     actionBtn.addEventListener("click", () => {
       if (isRunning) {
         void bridge.cancelComment(activeComment.id).then(() => {
-          void loadDrawerThread(activeComment.id, true);
+          void loadCardThread(activeComment.id, true);
         });
       } else {
         void doReply();
@@ -1522,7 +1666,7 @@ export function installInlineCommentOverlay(
       if (e.key === "Escape") {
         e.preventDefault();
         e.stopPropagation();
-        closeDrawer();
+        closeCard(activeComment.id);
         return;
       }
       if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
@@ -1533,9 +1677,9 @@ export function installInlineCommentOverlay(
     });
 
     footer.appendChild(actionBtn);
-    drawerEl.appendChild(footer);
+    card.el.appendChild(footer);
 
-    positionDrawer();
+    layoutOpenCards();
     if (hadFocus) {
       textarea.focus();
     }
@@ -1551,9 +1695,9 @@ export function installInlineCommentOverlay(
     renderedAnchors = [];
 
     const visibleAgents = activeMainAgentIdsOnScreen(bridge);
-    // Automatically close the floating drawer & popups when user switches to a different session
+    // Automatically close open comment cards & popups when user switches to a different session
     if (
-      drawerEl &&
+      (openCards.size > 0 || emptyDrawerEl) &&
       drawerMainAgentId &&
       visibleAgents.length > 0 &&
       !visibleAgents.includes(drawerMainAgentId)
@@ -1633,7 +1777,7 @@ export function installInlineCommentOverlay(
         if (validRects.length === 0) continue;
 
         const isHovered = hoveredCommentId === comment.id;
-        const isActiveInDrawer = drawerEl !== null && drawerCommentId === comment.id;
+        const isActiveInDrawer = openCards.has(comment.id);
         const isFlashed = flashCommentId === comment.id;
         const isRunning = comment.runtimeStatus === "running";
 
@@ -1676,8 +1820,8 @@ export function installInlineCommentOverlay(
     if (selectionBar && activeSelection) {
       placeSelectionBar();
     }
-    if (drawerEl) {
-      positionDrawer();
+    if (openCards.size > 0 || emptyDrawerEl) {
+      layoutOpenCards();
     }
   };
 
@@ -2230,7 +2374,9 @@ export function installInlineCommentOverlay(
         hideHoverCard();
         return;
       }
-      if (drawerEl) {
+      if (focusedCardId && openCards.has(focusedCardId)) {
+        closeCard(focusedCardId);
+      } else if (openCards.size > 0 || emptyDrawerEl) {
         closeDrawer();
       }
       return;
@@ -2283,8 +2429,10 @@ export function installInlineCommentOverlay(
 
   const unsubscribeChanges = bridge.subscribeChanges((mainAgentId) => {
     fetchForAgent(mainAgentId, true);
-    if (drawerEl && drawerMainAgentId === mainAgentId && drawerCommentId) {
-      void loadDrawerThread(drawerCommentId, true);
+    if (drawerMainAgentId === mainAgentId && openCards.size > 0) {
+      for (const commentId of openCards.keys()) {
+        void loadCardThread(commentId, true);
+      }
     }
   });
 
@@ -2298,7 +2446,6 @@ export function installInlineCommentOverlay(
 
   const dispose = () => {
     disposed = true;
-    stopDrawerPolling();
     clearInterval(pollTimer);
     if (flashTimer !== null) clearTimeout(flashTimer);
     clearHoverTimer();

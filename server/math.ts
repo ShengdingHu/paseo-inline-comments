@@ -192,7 +192,7 @@ async function invokeSiblingPluginRpc(
     const timer = setTimeout(() => {
       pending.delete(requestId);
       reject(new Error(`RPC timeout: ${pluginId}.${method}`));
-    }, 5000);
+    }, 10_000);
     pending.set(requestId, { resolve, reject, timer });
     socket.send(
       JSON.stringify({
@@ -222,10 +222,14 @@ export function closeMathBridge(): void {
 }
 
 const cache = new Map<string, RenderedMath | null>();
+const MAX_FORMULAS_PER_THREAD = 160;
+const MATH_RPC_CONCURRENCY = 4;
 
 /**
  * Render LaTeX expressions by invoking the sibling `advanced-markdown` plugin's
  * `advanced-markdown.math.render` RPC over Paseo's local daemon WebSocket.
+ * Uses bounded concurrency so we never trip advanced-markdown's in-flight busy cap,
+ * and never caches transient busy/unavailable errors.
  */
 export async function renderMathAssetsForTexts(
   _paseo: unknown,
@@ -255,8 +259,13 @@ export async function renderMathAssetsForTexts(
 
   if (jobs.length === 0) return result;
 
-  await Promise.all(
-    jobs.slice(0, 32).map(async (job) => {
+  const queue = jobs.slice(0, MAX_FORMULAS_PER_THREAD);
+  let cursor = 0;
+
+  const worker = async () => {
+    while (cursor < queue.length) {
+      const job = queue[cursor];
+      cursor += 1;
       try {
         const rendered = (await invokeSiblingPluginRpc(
           "advanced-markdown",
@@ -269,7 +278,7 @@ export async function renderMathAssetsForTexts(
           },
         )) as
           | { ok: true; png: string; width: number; height: number; baseline: number }
-          | { ok: false };
+          | { ok: false; reason?: string };
         if (rendered && rendered.ok) {
           const asset: RenderedMath = {
             png: rendered.png,
@@ -279,14 +288,21 @@ export async function renderMathAssetsForTexts(
           };
           cache.set(job.cacheKey, asset);
           result[job.key] = asset;
-        } else {
+        } else if (rendered?.reason === "invalid" || rendered?.reason === "too-large") {
+          // Only cache permanent syntax/size rejections; never cache transient busy/failed errors
           cache.set(job.cacheKey, null);
         }
       } catch {
         // Do not permanently cache transient RPC errors
       }
-    }),
+    }
+  };
+
+  const workers = Array.from(
+    { length: Math.min(MATH_RPC_CONCURRENCY, queue.length) },
+    () => worker(),
   );
+  await Promise.all(workers);
 
   return result;
 }

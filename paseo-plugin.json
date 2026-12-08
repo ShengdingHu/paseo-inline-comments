@@ -3,6 +3,9 @@
   "name": "Inline Comments",
   "description": "Highlight any sentence in a chat message to leave an inline margin comment, discuss it with the model as the author using prior context, or fork the thread into a sidebar session.",
   "icon": "assets/icon.png",
+  "media": [
+    "assets/screenshot.png"
+  ],
   "translations": {
     "zh-CN": {
       "name": "划词评论",

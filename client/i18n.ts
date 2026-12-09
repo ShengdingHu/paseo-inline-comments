@@ -32,6 +32,7 @@ export interface Strings {
   closeTooltip: string;
   prevTooltip: string;
   nextTooltip: string;
+  resizeTooltip: string;
   badgeMe: string;
   badgeAuthor: string;
   badgeError: string;
@@ -80,6 +81,7 @@ const EN: Strings = {
   closeTooltip: "Close card",
   prevTooltip: "Previous comment",
   nextTooltip: "Next comment",
+  resizeTooltip: "Drag to resize width · Double-click to reset",
   badgeMe: "Me",
   badgeAuthor: "Author",
   badgeError: "Error",
@@ -127,6 +129,7 @@ const ZH: Strings = {
   closeTooltip: "关闭卡片",
   prevTooltip: "上一条评论",
   nextTooltip: "下一条评论",
+  resizeTooltip: "拖动调整宽度 · 双击恢复默认",
   badgeMe: "我",
   badgeAuthor: "作者",
   badgeError: "出错",

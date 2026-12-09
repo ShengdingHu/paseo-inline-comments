@@ -804,6 +804,39 @@ export function installInlineCommentOverlay(
   let lastVisibleAgentsKey = "";
   let emptyDrawerEl: DomElement | null = null;
 
+  const WIDTH_STORAGE_KEY = "paseo-inline-comments.cardWidth";
+  const DEFAULT_CARD_WIDTH = 370;
+  const MIN_CARD_WIDTH = 280;
+  const loadSavedCardWidth = (): number => {
+    try {
+      const storage = (globalThis as { localStorage?: { getItem?(k: string): string | null } }).localStorage;
+      const raw = storage?.getItem?.(WIDTH_STORAGE_KEY);
+      const parsed = raw ? Number(raw) : NaN;
+      if (Number.isFinite(parsed) && parsed >= MIN_CARD_WIDTH && parsed <= 1400) {
+        return Math.round(parsed);
+      }
+    } catch {
+      // ignore storage errors
+    }
+    return DEFAULT_CARD_WIDTH;
+  };
+  const saveCardWidth = (w: number) => {
+    try {
+      const storage = (globalThis as { localStorage?: { setItem?(k: string, v: string): void } }).localStorage;
+      storage?.setItem?.(WIDTH_STORAGE_KEY, String(Math.round(w)));
+    } catch {
+      // ignore storage errors
+    }
+  };
+  let preferredCardWidth = loadSavedCardWidth();
+  let activeResize: {
+    edge: "left" | "right";
+    startX: number;
+    startWidth: number;
+    prevUserSelect: string;
+    prevCursor: string;
+  } | null = null;
+
   const rememberOpenCard = (mainAgentId: string, commentId: string) => {
     const prev = rememberedOpenCardsByAgent.get(mainAgentId) ?? [];
     if (!prev.includes(commentId)) {
@@ -1043,24 +1076,20 @@ export function installInlineCommentOverlay(
   const layoutOpenCards = () => {
     const margin = 12;
     const gap = 10;
-    const desiredWidth = 370;
-    const maxW = Math.max(280, window.innerWidth - margin * 2);
-    const fallbackWidth = Math.min(desiredWidth, maxW);
+    const maxW = Math.max(MIN_CARD_WIDTH, Math.min(960, window.innerWidth - margin * 2));
+    const width = Math.max(MIN_CARD_WIDTH, Math.min(preferredCardWidth, maxW));
     const pane = findChatPaneRect(drawerMainAgentId, focusedCardId, renderedAnchors, bridge);
 
     let left: number;
-    let width: number;
     if (pane) {
-      const spaceRight = window.innerWidth - pane.right - margin;
-      if (spaceRight >= 280) {
-        width = Math.min(desiredWidth, Math.max(280, Math.floor(spaceRight - 8)));
-        left = Math.round(pane.right + 8);
+      const preferredLeft = Math.round(pane.right + 8);
+      if (preferredLeft + width <= window.innerWidth - margin) {
+        left = preferredLeft;
       } else {
-        width = fallbackWidth;
-        left = Math.max(margin, Math.round(pane.right - width - 12));
+        // When user widens cards past the right margin, anchor to right edge and grow leftward smoothly
+        left = Math.max(margin, window.innerWidth - width - margin);
       }
     } else {
-      width = fallbackWidth;
       left = Math.max(margin, window.innerWidth - width - margin);
     }
 
@@ -1384,6 +1413,55 @@ export function installInlineCommentOverlay(
     card.lastRenderSig = sig;
 
     card.el.innerHTML = "";
+
+    const attachResizeHandle = (edge: "left" | "right") => {
+      const handle = document.createElement("div");
+      handle.setAttribute(UI_ROOT_ATTR, `resize-${edge}`);
+      handle.setAttribute("title", getStrings().resizeTooltip);
+      Object.assign(handle.style, {
+        position: "absolute",
+        top: "0",
+        bottom: "0",
+        [edge]: "0",
+        width: "7px",
+        cursor: "ew-resize",
+        zIndex: "20",
+        background: "transparent",
+        transition: "background 120ms ease",
+      });
+      handle.addEventListener("mouseenter", () => {
+        handle.style.background = "rgba(245, 158, 11, 0.28)";
+      });
+      handle.addEventListener("mouseleave", () => {
+        if (!activeResize) handle.style.background = "transparent";
+      });
+      handle.addEventListener("dblclick", (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        preferredCardWidth = DEFAULT_CARD_WIDTH;
+        saveCardWidth(preferredCardWidth);
+        layoutOpenCards();
+      });
+      handle.addEventListener("mousedown", (e) => {
+        if (e.button !== undefined && e.button !== 0) return;
+        e.preventDefault();
+        e.stopPropagation();
+        focusedCardId = card.commentId;
+        const rect = card.el.getBoundingClientRect();
+        activeResize = {
+          edge,
+          startX: e.clientX ?? 0,
+          startWidth: rect.width || preferredCardWidth,
+          prevUserSelect: document.body.style.userSelect || "",
+          prevCursor: document.body.style.cursor || "",
+        };
+        document.body.style.userSelect = "none";
+        document.body.style.cursor = "ew-resize";
+      });
+      card.el.appendChild(handle);
+    };
+    attachResizeHandle("left");
+    attachResizeHandle("right");
 
     const makeIconBtn = (
       label: string,
@@ -2487,12 +2565,31 @@ export function installInlineCommentOverlay(
   };
 
   const onMouseUp = (event: DomEvent) => {
+    if (activeResize) {
+      document.body.style.userSelect = activeResize.prevUserSelect;
+      document.body.style.cursor = activeResize.prevCursor;
+      saveCardWidth(preferredCardWidth);
+      activeResize = null;
+      return;
+    }
     if (event.button !== undefined && event.button !== 0) return;
     if (isInsidePluginUi(event.target)) return;
     checkSelection();
   };
 
   const onMouseMove = (event: DomEvent) => {
+    if (activeResize) {
+      const x = event.clientX;
+      if (x === undefined) return;
+      const dx = x - activeResize.startX;
+      const maxW = Math.max(MIN_CARD_WIDTH, Math.min(960, window.innerWidth - 24));
+      const nextWidth = activeResize.edge === "left"
+        ? activeResize.startWidth - dx
+        : activeResize.startWidth + dx;
+      preferredCardWidth = Math.max(MIN_CARD_WIDTH, Math.min(maxW, Math.round(nextWidth)));
+      layoutOpenCards();
+      return;
+    }
     if (composerCard) return;
     if (isInsidePluginUi(event.target)) {
       if (hoverCard && hoverCard.contains(event.target)) clearHoverTimer();
@@ -2625,6 +2722,11 @@ export function installInlineCommentOverlay(
 
   const dispose = () => {
     disposed = true;
+    if (activeResize) {
+      document.body.style.userSelect = activeResize.prevUserSelect;
+      document.body.style.cursor = activeResize.prevCursor;
+      activeResize = null;
+    }
     clearInterval(pollTimer);
     if (flashTimer !== null) clearTimeout(flashTimer);
     if (selectionChangeTimer !== null) clearTimeout(selectionChangeTimer);

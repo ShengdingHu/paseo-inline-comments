@@ -7,6 +7,7 @@ import type {
   RenderedMath,
 } from "../shared/contracts";
 import { renderMathAssetsForTexts } from "./math";
+import { promoteBackingAgentInPlace } from "./daemon-bridge";
 import * as store from "./store";
 import type { CommentRecord } from "./store";
 
@@ -451,8 +452,14 @@ export async function createComment(
 
 /**
  * Promote an inline comment into a real, visible Fork session in the Paseo sidebar
- * (linked under the main session via `parent`), seeded with both the prior main context
- * and the full comment discussion transcript so far.
+ * (linked under the main session via `paseo.parent-agent-id`).
+ *
+ * Preferred path (zero extra model turn): directly promote the comment's existing backing
+ * provider session into a visible foreground session so all comment turns transfer verbatim
+ * without re-prompting or re-reading context.
+ *
+ * Fallback path (only if the provider does not support native session import or has no
+ * persistence handle yet): create a seeded child session without sending a re-understanding turn.
  */
 export async function forkComment(
   paseo: PaseoApi,
@@ -474,73 +481,106 @@ export async function forkComment(
     }
   }
 
-  const mainSnap = await paseo.agents.ref(record.mainAgentId).refresh().catch(() => null);
-  const main = mainSnap?.agent;
-  const provider = main?.provider ?? record.provider;
-  const model = main?.model ?? record.model;
-  const providerSpec = model ? `${provider}/${model}` : provider;
+  const title = `Fork · ${truncate(record.anchor.selectedText.replace(/\s+/g, " "), 36)}`;
+  const forkLabels: Record<string, string> = {
+    "inline-comment-fork": "1",
+    "inline-comment.id": record.id,
+    "inline-comment.main": record.mainAgentId,
+    "paseo.parent-agent-id": record.mainAgentId,
+  };
 
-  const [mainMessages, thread] = await Promise.all([
-    fetchMainMessages(paseo, record.mainAgentId).catch(() => []),
-    getCommentThread(paseo, commentId),
-  ]);
+  // 1. Preferred zero-reprompt path: promote the existing comment session verbatim.
+  const backingSnap = await paseo.agents.ref(record.backingAgentId).refresh().catch(() => null);
+  const backing = backingSnap?.agent as
+    | (NonNullable<typeof backingSnap>["agent"] & {
+        persistence?: { provider?: string; sessionId?: string; nativeHandle?: string } | null;
+      })
+    | undefined;
+  const providerHandleId =
+    backing?.persistence?.sessionId ||
+    backing?.persistence?.nativeHandle ||
+    backing?.runtimeInfo?.sessionId ||
+    null;
 
-  const contextMarkdown = buildAuthorContextAttachment(mainMessages, record.anchor);
-  const commentLines: string[] = [
-    `# 划词评论讨论记录`,
-    "",
-    `> 划词原文：「${record.anchor.selectedText}」`,
-    "",
-  ];
-  for (const msg of thread.messages) {
-    const who = msg.role === "assistant" ? "作者" : msg.role === "user" ? "用户" : "错误";
-    commentLines.push(`### ${who}\n${msg.text}`);
+  let promotedAgentId: string | null = null;
+  if (backing && providerHandleId && backing.cwd) {
+    try {
+      const promoted = await promoteBackingAgentInPlace({
+        backingAgentId: record.backingAgentId,
+        provider: backing.provider || record.provider,
+        providerHandleId,
+        cwd: backing.cwd,
+        workspaceId: record.workspaceId,
+        title,
+        labels: forkLabels,
+      });
+      promotedAgentId = promoted.agentId;
+    } catch (err) {
+      console.warn(
+        "[paseo-inline-comments] in-place fork promotion failed, falling back to new session:",
+        err,
+      );
+    }
   }
 
-  const title = `Fork · ${truncate(record.anchor.selectedText.replace(/\s+/g, " "), 36)}`;
-  const handle = await paseo.workspaces.ref(record.workspaceId).agents.create({
-    config: {
-      provider: providerSpec,
-      ...(main?.thinkingOptionId ? { thinkingOptionId: main.thinkingOptionId } : {}),
-    },
-    title,
-    parent: record.mainAgentId,
-    prompt: [
-      `我从主对话的划词评论「${truncate(record.anchor.selectedText, 120)}」分叉出了这个独立会话。`,
-      "附件中包含了主对话前文上下文和刚才的评论问答记录。请先简短确认你已接续上下文，接下来我会在这里继续深入讨论。",
-    ].join("\n"),
-    attachments: [
-      {
-        type: "text",
-        mimeType: "text/plain",
-        title: "主对话上下文.md",
-        text: contextMarkdown,
-      },
-      {
-        type: "text",
-        mimeType: "text/plain",
-        title: "划词评论记录.md",
-        text: commentLines.join("\n\n"),
-      },
-    ],
-    labels: {
-      "inline-comment-fork": "1",
-      "inline-comment.id": record.id,
-      "inline-comment.main": record.mainAgentId,
-    },
-  });
+  // 2. Fallback only when provider doesn't support native session import:
+  //    create a fresh child session seeded with context, without triggering an extra turn.
+  if (!promotedAgentId) {
+    const mainSnap = await paseo.agents.ref(record.mainAgentId).refresh().catch(() => null);
+    const main = mainSnap?.agent;
+    const provider = main?.provider ?? record.provider;
+    const model = main?.model ?? record.model;
+    const providerSpec = model ? `${provider}/${model}` : provider;
 
-  // Archive the hidden background comment agent once promoted to a visible Fork session
-  try {
-    await paseo.agents.ref(record.backingAgentId).archive();
-  } catch {
-    // best effort
+    const [mainMessages, thread] = await Promise.all([
+      fetchMainMessages(paseo, record.mainAgentId).catch(() => []),
+      getCommentThread(paseo, commentId).catch(() => null),
+    ]);
+
+    const contextMarkdown = buildAuthorContextAttachment(mainMessages, record.anchor);
+    const commentLines: string[] = [
+      `# 划词评论讨论记录`,
+      "",
+      `> 划词原文：「${record.anchor.selectedText}」`,
+      "",
+    ];
+    for (const msg of thread?.messages ?? []) {
+      const who = msg.role === "assistant" ? "作者" : msg.role === "user" ? "用户" : "错误";
+      commentLines.push(`### ${who}\n${msg.text}`);
+    }
+
+    const handle = await paseo.workspaces.ref(record.workspaceId).agents.create({
+      config: {
+        provider: providerSpec,
+        ...(main?.thinkingOptionId ? { thinkingOptionId: main.thinkingOptionId } : {}),
+        systemPrompt: [
+          contextMarkdown,
+          "",
+          commentLines.join("\n\n"),
+        ].join("\n"),
+      },
+      title,
+      parent: record.mainAgentId,
+      labels: {
+        "inline-comment-fork": "1",
+        "inline-comment.id": record.id,
+        "inline-comment.main": record.mainAgentId,
+      },
+    });
+    promotedAgentId = handle.id;
+
+    try {
+      await paseo.agents.ref(record.backingAgentId).archive();
+    } catch {
+      // best effort
+    }
   }
 
   const now = Date.now();
   store.upsertComment({
     ...record,
-    forkedAgentId: handle.id,
+    backingAgentId: promotedAgentId,
+    forkedAgentId: promotedAgentId,
     updatedAt: now,
   });
 
@@ -552,7 +592,7 @@ export async function forkComment(
   });
 
   return {
-    agentId: handle.id,
+    agentId: promotedAgentId,
     workspaceId: record.workspaceId,
     created: true,
   };
@@ -626,10 +666,13 @@ export async function deleteComment(paseo: PaseoApi, commentId: string): Promise
   const record = store.getComment(commentId);
   if (!record) return;
 
-  try {
-    await paseo.agents.ref(record.backingAgentId).archive();
-  } catch {
-    // Best effort archive.
+  // Only archive the hidden background agent; never archive a user-visible Forked session.
+  if (!record.forkedAgentId || record.backingAgentId !== record.forkedAgentId) {
+    try {
+      await paseo.agents.ref(record.backingAgentId).archive();
+    } catch {
+      // Best effort archive.
+    }
   }
 
   store.removeComment(commentId);

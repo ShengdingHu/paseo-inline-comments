@@ -453,12 +453,31 @@ function buildRangeFromRawOffsets(
   }
 }
 
-function findAnchorRangeInMessage(
+function buildRangesFromRawOffsets(
+  segments: TextSegment[],
+  rawStart: number,
+  rawEnd: number,
+): DomRange[] {
+  const fullRange = buildRangeFromRawOffsets(segments, rawStart, rawEnd);
+  return fullRange ? [fullRange] : [];
+}
+
+/**
+ * Find one or more DOM ranges matching an anchor.
+ * Handles:
+ *  1) Exact text match (with prefix/suffix disambiguation)
+ *  2) Whitespace-normalized match
+ *  3) Whitespace-stripped match (cross-block selections)
+ *  4) Per-line / multi-segment matching (essential when React Native Web Markdown inserts
+ *     non-selectable bullet/number markers like "•" or "1." between list items so
+ *     selection.toString() omits markers that DOM text nodes contain!)
+ */
+function findAnchorRangesInMessage(
   message: DomElement,
   anchor: CommentAnchor,
-): DomRange | null {
+): DomRange[] {
   const { fullText, segments } = collectTextSegments(message);
-  if (!fullText) return null;
+  if (!fullText) return [];
 
   const target = anchor.selectedText;
   const exactHits: number[] = [];
@@ -487,22 +506,21 @@ function findAnchorRangeInMessage(
         bestIdx = hit;
       }
     }
-    return buildRangeFromRawOffsets(segments, bestIdx, bestIdx + target.length);
+    return buildRangesFromRawOffsets(segments, bestIdx, bestIdx + target.length);
   }
 
   const { norm, toRaw } = normalizeWhitespaceWithMap(fullText);
   const normNeedle = anchor.selectedText.replace(/\s+/g, " ").trim();
-  if (!normNeedle) return null;
+  if (!normNeedle) return [];
   const normIdx = norm.indexOf(normNeedle);
   if (normIdx >= 0) {
     const rawStart = toRaw[normIdx];
     const lastNormIdx = normIdx + normNeedle.length - 1;
     const rawEnd = (toRaw[lastNormIdx] ?? rawStart) + 1;
-    return buildRangeFromRawOffsets(segments, rawStart, rawEnd);
+    return buildRangesFromRawOffsets(segments, rawStart, rawEnd);
   }
 
-  // Fallback for multi-line / cross-block selections (e.g. across <li>/<p>) where
-  // selection.toString() inserts newlines/spaces that DOM text-node concatenation omits.
+  // Whitespace-stripped compact index (shared by strategies 3 & 4)
   let compact = "";
   const compactToRaw: number[] = [];
   for (let i = 0; i < fullText.length; i += 1) {
@@ -512,13 +530,74 @@ function findAnchorRangeInMessage(
     }
   }
   const compactNeedle = anchor.selectedText.replace(/\s+/g, "");
-  if (!compactNeedle) return null;
+  if (!compactNeedle) return [];
+
   const compactIdx = compact.indexOf(compactNeedle);
-  if (compactIdx < 0) return null;
-  const rawStart = compactToRaw[compactIdx];
-  const lastCompactIdx = compactIdx + compactNeedle.length - 1;
-  const rawEnd = (compactToRaw[lastCompactIdx] ?? rawStart) + 1;
-  return buildRangeFromRawOffsets(segments, rawStart, rawEnd);
+  if (compactIdx >= 0) {
+    const rawStart = compactToRaw[compactIdx];
+    const lastCompactIdx = compactIdx + compactNeedle.length - 1;
+    const rawEnd = (compactToRaw[lastCompactIdx] ?? rawStart) + 1;
+    return buildRangesFromRawOffsets(segments, rawStart, rawEnd);
+  }
+
+  // Strategy 4: Multi-line / cross-list-item matching.
+  // Each selected line is matched sequentially in `compact` so intervening DOM list bullets
+  // (•, ·, 1., 2.), inline math SVGs, or empty separators never break anchoring.
+  const rawLines = anchor.selectedText
+    .split(/\r?\n/)
+    .map((line) => line.replace(/^\s*(?:[•·◦▪▸\-*]|\d+[.)、])\s*/, "").replace(/\s+/g, ""))
+    .filter((line) => line.length >= 2);
+
+  if (rawLines.length >= 2) {
+    const lineRanges: DomRange[] = [];
+    let cursor = 0;
+    let firstRawStart = -1;
+    let lastRawEnd = -1;
+    for (const lineNeedle of rawLines) {
+      let pos = compact.indexOf(lineNeedle, cursor);
+      if (pos < 0 && lineNeedle.length > 24) {
+        // Fallback to head slice of the line if inline math/markup split the middle
+        pos = compact.indexOf(lineNeedle.slice(0, 20), cursor);
+      }
+      if (pos < 0) continue;
+      const matchLen = compact.startsWith(lineNeedle, pos)
+        ? lineNeedle.length
+        : Math.min(lineNeedle.length, 20);
+      const rStart = compactToRaw[pos];
+      const rEnd = (compactToRaw[pos + matchLen - 1] ?? rStart) + 1;
+      if (firstRawStart < 0) firstRawStart = rStart;
+      lastRawEnd = rEnd;
+      const r = buildRangeFromRawOffsets(segments, rStart, rEnd);
+      if (r) lineRanges.push(r);
+      cursor = pos + matchLen;
+    }
+    if (lineRanges.length > 0) {
+      return lineRanges;
+    }
+    if (firstRawStart >= 0 && lastRawEnd > firstRawStart) {
+      return buildRangesFromRawOffsets(segments, firstRawStart, lastRawEnd);
+    }
+  }
+
+  // Strategy 5: Single-line selection spanning inline math/code gaps: anchor from head to tail
+  if (compactNeedle.length >= 16) {
+    const headLen = Math.min(18, Math.floor(compactNeedle.length / 2));
+    const tailLen = Math.min(18, Math.floor(compactNeedle.length / 2));
+    const headIdx = compact.indexOf(compactNeedle.slice(0, headLen));
+    if (headIdx >= 0) {
+      const tailSearchEnd = Math.min(compact.length, headIdx + compactNeedle.length + 120);
+      const tailWindow = compact.slice(headIdx + headLen, tailSearchEnd);
+      const tailRel = tailWindow.indexOf(compactNeedle.slice(-tailLen));
+      const rawStart = compactToRaw[headIdx];
+      const rawEnd =
+        tailRel >= 0
+          ? (compactToRaw[headIdx + headLen + tailRel + tailLen - 1] ?? rawStart) + 1
+          : (compactToRaw[headIdx + headLen - 1] ?? rawStart) + 1;
+      return buildRangesFromRawOffsets(segments, rawStart, rawEnd);
+    }
+  }
+
+  return [];
 }
 
 function computeAnchorFromSelection(message: DomElement, selectedText: string): CommentAnchor {
@@ -1814,41 +1893,43 @@ export function installInlineCommentOverlay(
 
       for (const comment of comments) {
         let matchedMsg: DomElement | null = null;
-        let matchedRange: DomRange | null = null;
+        let matchedRanges: DomRange[] = [];
         const fp = comment.anchor.messageFingerprint.slice(0, 40);
 
         for (let m = messages.length - 1; m >= 0; m -= 1) {
           const msg = messages[m];
           const text = (msg.textContent ?? "").replace(/\s+/g, " ");
           if (fp && text.includes(fp)) {
-            const range = findAnchorRangeInMessage(msg, comment.anchor);
-            if (range) {
+            const ranges = findAnchorRangesInMessage(msg, comment.anchor);
+            if (ranges.length > 0) {
               matchedMsg = msg;
-              matchedRange = range;
+              matchedRanges = ranges;
               break;
             }
           }
         }
-        if (!matchedRange) {
+        if (matchedRanges.length === 0) {
           for (let m = messages.length - 1; m >= 0; m -= 1) {
-            const range = findAnchorRangeInMessage(messages[m], comment.anchor);
-            if (range) {
+            const ranges = findAnchorRangesInMessage(messages[m], comment.anchor);
+            if (ranges.length > 0) {
               matchedMsg = messages[m];
-              matchedRange = range;
+              matchedRanges = ranges;
               break;
             }
           }
         }
-        if (!matchedMsg || !matchedRange) continue;
+        if (!matchedMsg || matchedRanges.length === 0) continue;
 
         const clip = findScrollClipBounds(matchedMsg);
-        const rawRects = matchedRange.getClientRects();
         const validRects: DomRect[] = [];
-        for (let rIdx = 0; rIdx < rawRects.length; rIdx += 1) {
-          const r = rawRects[rIdx];
-          if (r.width < 2 || r.height < 2) continue;
-          if (r.bottom < clip.top + 4 || r.top > clip.bottom - 4) continue;
-          validRects.push(r);
+        for (const range of matchedRanges) {
+          const rawRects = range.getClientRects();
+          for (let rIdx = 0; rIdx < rawRects.length; rIdx += 1) {
+            const r = rawRects[rIdx];
+            if (r.width < 2 || r.height < 2) continue;
+            if (r.bottom < clip.top + 4 || r.top > clip.bottom - 4) continue;
+            validRects.push(r);
+          }
         }
         if (validRects.length === 0) continue;
 

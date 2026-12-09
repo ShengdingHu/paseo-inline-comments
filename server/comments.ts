@@ -504,6 +504,7 @@ export async function forkComment(
       ...(main?.thinkingOptionId ? { thinkingOptionId: main.thinkingOptionId } : {}),
     },
     title,
+    parent: record.mainAgentId,
     prompt: [
       `我从主对话的划词评论「${truncate(record.anchor.selectedText, 120)}」分叉出了这个独立会话。`,
       "附件中包含了主对话前文上下文和刚才的评论问答记录。请先简短确认你已接续上下文，接下来我会在这里继续深入讨论。",

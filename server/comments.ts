@@ -502,6 +502,43 @@ export async function forkComment(
     backing?.runtimeInfo?.sessionId ||
     null;
 
+  // Detect whether the backing agent is currently mid-turn (still generating a reply).
+  // Deleting/importing a live session interrupts its in-flight turn, so we record the
+  // unanswered user prompt beforehand and automatically resume it on the promoted Fork
+  // session right after promotion.
+  const wasRunning =
+    backing?.status === "running" || backing?.status === "initializing";
+  let pendingUserPrompt: string | null = null;
+  if (wasRunning) {
+    try {
+      const page = await paseo.agents
+        .ref(record.backingAgentId)
+        .timeline.refetch({ direction: "tail", limit: 40, projection: "canonical" });
+      let lastUserText: string | null = null;
+      let sawAssistantAfterLastUser = false;
+      for (const entry of page.entries) {
+        const item = entry.item;
+        if (item.type === "user_message" && item.text.trim()) {
+          lastUserText = item.text;
+          sawAssistantAfterLastUser = false;
+        } else if (item.type === "assistant_message" && item.text.trim()) {
+          sawAssistantAfterLastUser = true;
+        }
+      }
+      if (lastUserText && !sawAssistantAfterLastUser) {
+        pendingUserPrompt = lastUserText;
+      } else if (!lastUserText && record.initialComment) {
+        pendingUserPrompt = [
+          `> 划词引用：「${truncate(record.anchor.selectedText, 600)}」`,
+          "",
+          record.initialComment,
+        ].join("\n");
+      }
+    } catch {
+      pendingUserPrompt = record.initialComment || null;
+    }
+  }
+
   let promotedAgentId: string | null = null;
   if (backing && providerHandleId && backing.cwd) {
     try {
@@ -515,6 +552,39 @@ export async function forkComment(
         labels: forkLabels,
       });
       promotedAgentId = promoted.agentId;
+
+      // If the backing session was mid-turn when forked, check whether the imported
+      // timeline already received the reply before close; if not, kick off the reply
+      // automatically in the newly promoted Fork session.
+      if (wasRunning && pendingUserPrompt) {
+        try {
+          const importedPage = await paseo.agents
+            .ref(promotedAgentId)
+            .timeline.refetch({ direction: "tail", limit: 20, projection: "canonical" })
+            .catch(() => null);
+          let hasCompletedReplyAfterLastUser = false;
+          let importedHasLastUser = false;
+          if (importedPage) {
+            for (const entry of importedPage.entries) {
+              const item = entry.item;
+              if (item.type === "user_message" && item.text.trim()) {
+                importedHasLastUser = true;
+                hasCompletedReplyAfterLastUser = false;
+              } else if (item.type === "assistant_message" && item.text.trim()) {
+                hasCompletedReplyAfterLastUser = true;
+              }
+            }
+          }
+          if (!hasCompletedReplyAfterLastUser) {
+            const resumePrompt = importedHasLastUser
+              ? "请继续完成你刚才被中断的回复。"
+              : pendingUserPrompt;
+            await paseo.agents.ref(promotedAgentId).send(resumePrompt);
+          }
+        } catch (err) {
+          console.warn("[paseo-inline-comments] failed to resume interrupted turn on forked session:", err);
+        }
+      }
     } catch (err) {
       console.warn(
         "[paseo-inline-comments] in-place fork promotion failed, falling back to new session:",
@@ -524,7 +594,8 @@ export async function forkComment(
   }
 
   // 2. Fallback only when provider doesn't support native session import:
-  //    create a fresh child session seeded with context, without triggering an extra turn.
+  //    create a fresh child session seeded with context; only send a turn if the comment
+  //    was mid-reply when forked.
   if (!promotedAgentId) {
     const mainSnap = await paseo.agents.ref(record.mainAgentId).refresh().catch(() => null);
     const main = mainSnap?.agent;
@@ -561,6 +632,7 @@ export async function forkComment(
       },
       title,
       parent: record.mainAgentId,
+      ...(wasRunning && pendingUserPrompt ? { prompt: pendingUserPrompt } : {}),
       labels: {
         "inline-comment-fork": "1",
         "inline-comment.id": record.id,

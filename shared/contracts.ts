@@ -75,6 +75,20 @@ export const commentsList = defineRpc({
   }),
 });
 
+export const mergeStateSchema = z.discriminatedUnion("status", [
+  z.object({ status: z.literal("idle") }),
+  z.object({ status: z.literal("merging") }),
+  z.object({ status: z.literal("sent") }),
+  z.object({ status: z.literal("failed"), error: z.string() }),
+]);
+export type MergeState = z.infer<typeof mergeStateSchema>;
+
+export const commentsMerge = defineRpc({
+  name: "inline-comments.merge",
+  input: z.object({ commentId: z.string().min(1) }),
+  output: z.object({ ok: z.boolean() }),
+});
+
 export const commentsGetThread = defineRpc({
   name: "inline-comments.thread",
   input: z.object({
@@ -85,6 +99,7 @@ export const commentsGetThread = defineRpc({
     comment: commentViewSchema,
     messages: z.array(commentMessageSchema),
     running: z.boolean(),
+    merge: mergeStateSchema,
     mathAssets: z.record(z.string(), renderedMathSchema).default({}),
   }),
 });

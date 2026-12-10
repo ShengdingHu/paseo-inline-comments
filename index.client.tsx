@@ -9,6 +9,7 @@ import {
   commentsFork,
   commentsGetThread,
   commentsList,
+  commentsMerge,
   commentsReply,
   commentsSetResolved,
 } from "./shared/contracts";
@@ -94,6 +95,9 @@ export default function contribute(client: PluginClientContext) {
     },
     async replyComment(commentId: string, text: string) {
       await client.rpc(commentsReply, { commentId, text });
+    },
+    async mergeComment(commentId: string) {
+      await client.rpc(commentsMerge, { commentId });
     },
     async forkComment(commentId: string) {
       return client.rpc(commentsFork, { commentId });

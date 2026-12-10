@@ -3,6 +3,7 @@ import type {
   CommentAnchor,
   CommentMessage,
   CommentView,
+  MergeState,
   RenderedMath,
 } from "../shared/contracts";
 import { renderRichMarkdown } from "./rich-render";
@@ -162,6 +163,7 @@ export interface CommentThreadPayload {
   comment: CommentView;
   messages: CommentMessage[];
   running: boolean;
+  merge: MergeState;
   mathAssets: Record<string, RenderedMath>;
 }
 
@@ -170,6 +172,7 @@ export interface WebCommentBridge {
   getThread(commentId: string, mathColor?: string): Promise<CommentThreadPayload>;
   createComment(mainAgentId: string, anchor: CommentAnchor, comment: string): Promise<CommentView>;
   replyComment(commentId: string, text: string): Promise<void>;
+  mergeComment(commentId: string): Promise<void>;
   forkComment(commentId: string): Promise<{ agentId: string; workspaceId: string; created: boolean }>;
   openAgent(agentId: string, workspaceId: string): Promise<boolean>;
   setResolved(commentId: string, resolved: boolean): Promise<CommentView>;
@@ -791,6 +794,7 @@ export function installInlineCommentOverlay(
     thread: CommentThreadPayload | null;
     loading: boolean;
     sending: boolean;
+    startingMerge: boolean;
     error: string | null;
     draftValue: string;
     lastRenderSig: string;
@@ -978,6 +982,8 @@ export function installInlineCommentOverlay(
       isRunning,
       card.loading,
       card.sending,
+      card.startingMerge,
+      card.thread?.merge,
       card.error,
       mathCount,
     ]);
@@ -1060,7 +1066,7 @@ export function installInlineCommentOverlay(
         skipIfUnchanged: silent,
       });
 
-      if (payload.running) {
+      if (payload.running || payload.merge.status === "merging") {
         if (card.pollTimer === null) {
           card.pollTimer = setInterval(() => {
             if (openCards.has(commentId)) void loadCardThread(commentId, true);
@@ -1274,6 +1280,7 @@ export function installInlineCommentOverlay(
         thread: null,
         loading: false,
         sending: false,
+        startingMerge: false,
         error: null,
         draftValue: "",
         lastRenderSig: "",
@@ -1481,13 +1488,16 @@ export function installInlineCommentOverlay(
       onClick: () => void,
       hoverColor?: string,
     ): DomElement => {
-      const btn = document.createElement("div");
-      btn.setAttribute("role", "button");
+      const btn = document.createElement("button");
+      btn.setAttribute("type", "button");
       btn.setAttribute("title", title);
       btn.textContent = label;
       Object.assign(btn.style, {
         width: "22px",
         height: "22px",
+        border: "0",
+        padding: "0",
+        background: "transparent",
         display: "flex",
         alignItems: "center",
         justifyContent: "center",
@@ -1572,8 +1582,26 @@ export function installInlineCommentOverlay(
       showToast(getStrings().forkedToast);
     };
 
-    // Fork button
     const t = getStrings();
+    const merge = card.thread?.merge;
+    const merging = card.startingMerge || merge?.status === "merging";
+    const mergeBtn = makeIconBtn(merging ? "…" : "↩", merging ? t.merging : t.mergeTooltip, () => {
+      if (card.startingMerge || card.thread?.merge.status === "merging") return;
+      card.startingMerge = true;
+      renderCard(card);
+      void bridge.mergeComment(card.commentId)
+        .then(() => loadCardThread(card.commentId, true))
+        .catch((err) => showToast(err instanceof Error ? err.message : t.sendFailed))
+        .finally(() => {
+          card.startingMerge = false;
+          if (openCards.get(card.commentId) === card) renderCard(card);
+        });
+    });
+    mergeBtn.setAttribute("aria-label", t.mergeTooltip);
+    if (merging) mergeBtn.setAttribute("disabled", "");
+    actions.appendChild(mergeBtn);
+
+    // Fork button
     let forking = false;
     const isForked = Boolean(activeComment.forkedAgentId);
     const forkBtn = makeIconBtn(
@@ -1650,6 +1678,18 @@ export function installInlineCommentOverlay(
     );
     topBar.appendChild(actions);
     card.el.appendChild(topBar);
+
+    if (merge && merge.status !== "idle") {
+      const status = document.createElement("div");
+      status.setAttribute("role", "status");
+      status.textContent = merge.status === "merging" ? t.merging
+        : merge.status === "sent" ? t.mergeSent : merge.error;
+      Object.assign(status.style, {
+        padding: "4px 12px", fontSize: "12px",
+        color: merge.status === "failed" ? "#ef4444" : "var(--colors-foreground-muted, #71717a)",
+      });
+      card.el.appendChild(status);
+    }
 
     // 2. If already forked, show redirect notice
     if (activeComment.forkedAgentId) {

@@ -7,6 +7,7 @@ import {
   commentsFork,
   commentsGetThread,
   commentsList,
+  commentsMerge,
   commentsReply,
   commentsSetResolved,
 } from "./shared/contracts";
@@ -17,6 +18,7 @@ import {
   forkComment,
   getCommentThread,
   listComments,
+  mergeComment,
   onCommentChange,
   replyComment,
   setCommentResolved,
@@ -40,6 +42,11 @@ export default function contribute(server: PluginServerContext) {
   server.handle(commentsReply, async ({ commentId, text }, { paseo }) =>
     replyComment(paseo, commentId, text),
   );
+
+  server.handle(commentsMerge, async ({ commentId }, { paseo }) => {
+    await mergeComment(paseo, commentId);
+    return { ok: true };
+  });
 
   server.handle(commentsFork, async ({ commentId }, { paseo }) =>
     forkComment(paseo, commentId),

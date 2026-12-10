@@ -10,6 +10,8 @@ When collapsed, each comment remains permanently marked as a subtle amber underl
 
 Each card also includes a Fork button that promotes the comment's existing backing session directly into a visible child session in Paseo's sidebar (preserving the exact comment turns without triggering an extra re-understanding turn, or resuming an in-flight reply if forked mid-generation). Once forked, opening the comment card displays a link to jump to that forked session.
 
+Use `↩` on a card or **Merge** on mobile to send feedback to the session where the comment was made. A temporary background session using the main session’s current model summarizes the reader’s requests, corrections, and open questions. The user message starts with `【用户评论文本】` and includes the selected passage. If the main session is busy, Paseo queues the message.
+
 ## LaTeX math and themes
 
 If the `advanced-markdown` plugin is installed and running on the same daemon, inline and display LaTeX expressions inside comment replies are rendered via its `advanced-markdown.math.render` RPC using the active Paseo theme's foreground color, so both light and dark themes remain legible. Without `advanced-markdown`, LaTeX falls back to inline code formatting.

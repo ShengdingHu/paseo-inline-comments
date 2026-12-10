@@ -23,6 +23,10 @@ export interface Strings {
   loadingFailed: string;
   sendFailed: string;
   commentFailed: string;
+  mergeBtn: string;
+  mergeTooltip: string;
+  merging: string;
+  mergeSent: string;
   forkTooltipJump: string;
   forkTooltipCreate: string;
   forkedToast: string;
@@ -72,6 +76,10 @@ const EN: Strings = {
   loadingFailed: "Failed to load comment",
   sendFailed: "Failed to send",
   commentFailed: "Failed to create comment",
+  mergeBtn: "Merge",
+  mergeTooltip: "Summarize your feedback and send it to the main session",
+  merging: "Merging…",
+  mergeSent: "Last feedback summary sent to the main session",
   forkTooltipJump: "Open forked session",
   forkTooltipCreate: "Fork into sidebar session",
   forkedToast: "Forked into sidebar. Open it from the session list.",
@@ -120,6 +128,10 @@ const ZH: Strings = {
   loadingFailed: "加载评论失败",
   sendFailed: "发送失败",
   commentFailed: "评论发送失败",
+  mergeBtn: "合并",
+  mergeTooltip: "合并回主会话：总结并发送这条评论里的用户反馈",
+  merging: "正在合并…",
+  mergeSent: "上次反馈摘要已发回主会话",
   forkTooltipJump: "跳转到已创建的 Fork 会话",
   forkTooltipCreate: "展开为独立 Fork 会话（显示在左侧边栏）",
   forkedToast: "已在左侧边栏展开，请从左侧会话列表打开",

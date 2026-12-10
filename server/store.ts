@@ -13,6 +13,8 @@ export interface CommentRecord {
   model: string;
   anchor: CommentAnchor;
   initialComment: string;
+  lastMergedFeedback?: string;
+  pendingMerge?: { digest: string; text: string };
   status: CommentStatus;
   createdAt: number;
   updatedAt: number;
@@ -31,6 +33,7 @@ const records = new Map<string, CommentRecord>();
 let loadedPromise: Promise<void> | null = null;
 let saveTimer: ReturnType<typeof setTimeout> | null = null;
 let seq = 0;
+let writeQueue = Promise.resolve();
 
 export function ensureLoaded(): Promise<void> {
   loadedPromise ??= (async () => {
@@ -58,7 +61,7 @@ function scheduleSave(): void {
   if (saveTimer) clearTimeout(saveTimer);
   saveTimer = setTimeout(() => {
     saveTimer = null;
-    void flushSave();
+    void flushSave().catch((err) => console.error("[paseo-inline-comments] failed to persist comments:", err));
   }, SAVE_DEBOUNCE_MS);
 }
 
@@ -67,7 +70,7 @@ export async function flushSave(): Promise<void> {
     clearTimeout(saveTimer);
     saveTimer = null;
   }
-  try {
+  const save = writeQueue.then(async () => {
     await mkdir(DATA_DIR, { recursive: true, mode: 0o700 });
     const payload: PersistedData = {
       version: 1,
@@ -76,9 +79,9 @@ export async function flushSave(): Promise<void> {
     const tmp = `${DATA_FILE}.tmp`;
     await writeFile(tmp, JSON.stringify(payload, null, 2), { encoding: "utf8", mode: 0o600 });
     await rename(tmp, DATA_FILE);
-  } catch (error) {
-    console.error("[paseo-inline-comments] failed to persist comments:", error);
-  }
+  });
+  writeQueue = save.catch(() => undefined);
+  return save;
 }
 
 export function newCommentId(): string {

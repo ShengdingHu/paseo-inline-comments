@@ -11,6 +11,7 @@ export interface MobileCommentBridge {
   getThread(commentId: string): Promise<CommentThreadPayload>;
   createComment(mainAgentId: string, anchor: CommentAnchor, comment: string): Promise<CommentView>;
   replyComment(commentId: string, text: string): Promise<void>;
+  mergeComment(commentId: string): Promise<void>;
   forkComment(commentId: string): Promise<{ agentId: string; workspaceId: string; created: boolean }>;
   openAgent(agentId: string, workspaceId: string): Promise<boolean>;
   deleteComment(commentId: string): Promise<void>;
@@ -44,6 +45,7 @@ export function createMobileCommentsSheet(bridge: MobileCommentBridge) {
     const [loadingThread, setLoadingThread] = useState(false);
     const [error, setError] = useState<string | null>(null);
 
+    const [startingMerge, setStartingMerge] = useState<string | null>(null);
     const [replyDraft, setReplyDraft] = useState("");
     const [sendingReply, setSendingReply] = useState(false);
 
@@ -253,10 +255,12 @@ export function createMobileCommentsSheet(bridge: MobileCommentBridge) {
     }
 
     if (mode.kind === "thread") {
-      const activeComment =
-        thread?.comment ?? comments.find((c) => c.id === mode.commentId) ?? null;
+      const activeThread = thread?.comment.id === mode.commentId ? thread : null;
+      const activeComment = activeThread?.comment ?? comments.find((c) => c.id === mode.commentId);
+      const merge = activeThread?.merge;
+      const merging = startingMerge === mode.commentId || merge?.status === "merging";
       const isForked = Boolean(activeComment?.forkedAgentId);
-      const isRunning = Boolean(thread?.running && !isForked);
+      const isRunning = Boolean(activeThread?.running && !isForked);
 
       return (
         <View style={{ padding: 14, gap: 10, maxHeight: 580 }}>
@@ -265,6 +269,25 @@ export function createMobileCommentsSheet(bridge: MobileCommentBridge) {
               <Text style={{ color: muted, fontSize: 14, fontWeight: "600" }}>{t.mobileBackBtn}</Text>
             </Pressable>
             <View style={{ flexDirection: "row", gap: 12 }}>
+              <Pressable
+                accessibilityLabel={t.mergeTooltip}
+                disabled={merging}
+                onPress={async () => {
+                  setStartingMerge(mode.commentId);
+                  try {
+                    await bridge.mergeComment(mode.commentId);
+                    await refreshThread(mode.commentId, true);
+                  } catch (err) {
+                    setError(err instanceof Error ? err.message : t.sendFailed);
+                  } finally {
+                    setStartingMerge(null);
+                  }
+                }}
+              >
+                <Text style={{ color: merging ? muted : blue, fontSize: 13, fontWeight: "600" }}>
+                  {merging ? t.merging : t.mergeBtn}
+                </Text>
+              </Pressable>
               {activeComment ? (
                 <Pressable onPress={() => void handleFork(activeComment)}>
                   <Text style={{ color: blue, fontSize: 13, fontWeight: "600" }}>
@@ -293,6 +316,13 @@ export function createMobileCommentsSheet(bridge: MobileCommentBridge) {
             </View>
           ) : null}
 
+          {merge?.status === "sent" || merge?.status === "failed" ? (
+            <Text style={{ color: merge.status === "failed" ? red : muted, fontSize: 12 }}>
+              {merge.status === "failed" ? merge.error : t.mergeSent}
+            </Text>
+          ) : null}
+          {error ? <Text style={{ color: red, fontSize: 12 }}>{error}</Text> : null}
+
           {isForked && activeComment?.forkedAgentId ? (
             <View style={{ paddingVertical: 20, alignItems: "center", gap: 12 }}>
               <Text style={{ color: muted, fontSize: 13, textAlign: "center" }}>
@@ -317,10 +347,10 @@ export function createMobileCommentsSheet(bridge: MobileCommentBridge) {
           ) : (
             <>
               <ScrollView style={{ maxHeight: 340 }} contentContainerStyle={{ gap: 12, paddingVertical: 4 }}>
-                {loadingThread && !thread ? (
+                {loadingThread && !activeThread ? (
                   <ActivityIndicator size="small" color={amber} />
                 ) : null}
-                {(thread?.messages ?? []).map((msg) => {
+                {(activeThread?.messages ?? []).map((msg) => {
                   const isAuthor = msg.role === "assistant";
                   const isErr = msg.role === "error";
                   return (
@@ -357,7 +387,6 @@ export function createMobileCommentsSheet(bridge: MobileCommentBridge) {
                     {t.authorReplying}
                   </Text>
                 ) : null}
-                {error ? <Text style={{ color: red, fontSize: 12 }}>{error}</Text> : null}
               </ScrollView>
 
               <View style={{ flexDirection: "row", alignItems: "flex-end", gap: 8 }}>

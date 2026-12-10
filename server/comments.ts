@@ -5,7 +5,9 @@ import type {
   CommentRuntimeStatus,
   CommentView,
   RenderedMath,
+  MergeState,
 } from "../shared/contracts";
+import { getMergeState, startMerge } from "./merge";
 import { renderMathAssetsForTexts } from "./math";
 import { promoteBackingAgentInPlace } from "./daemon-bridge";
 import * as store from "./store";
@@ -252,6 +254,7 @@ export async function getCommentThread(
   comment: CommentView;
   messages: CommentMessage[];
   running: boolean;
+  merge: MergeState;
   mathAssets: Record<string, RenderedMath>;
 }> {
   await store.ensureLoaded();
@@ -333,6 +336,7 @@ export async function getCommentThread(
 
   return {
     comment,
+    merge: getMergeState(store.getComment(commentId) ?? record),
     messages,
     running: runtimeStatus === "running" || runtimeStatus === "initializing",
     mathAssets,
@@ -650,7 +654,7 @@ export async function forkComment(
 
   const now = Date.now();
   store.upsertComment({
-    ...record,
+    ...(store.getComment(commentId) ?? record),
     backingAgentId: promotedAgentId,
     forkedAgentId: promotedAgentId,
     updatedAt: now,
@@ -668,6 +672,15 @@ export async function forkComment(
     workspaceId: record.workspaceId,
     created: true,
   };
+}
+
+export async function mergeComment(paseo: PaseoApi, commentId: string): Promise<void> {
+  await store.ensureLoaded();
+  const record = store.getComment(commentId);
+  if (!record) throw new Error("评论不存在");
+  startMerge(paseo, record, () => {
+    emitChange({ mainAgentId: record.mainAgentId, commentId, reason: "updated", at: Date.now() });
+  });
 }
 
 export async function replyComment(
@@ -691,7 +704,7 @@ export async function replyComment(
 
   const now = Date.now();
   store.upsertComment({
-    ...record,
+    ...(store.getComment(commentId) ?? record),
     status: "open",
     updatedAt: now,
   });

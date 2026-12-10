@@ -45,6 +45,10 @@ export interface Strings {
   newCommentPlaceholder: string;
   sendBtn: string;
   stopBtn: string;
+  stopping: string;
+  stopFailed: string;
+  replyAndMerge: string;
+  waitToMerge: string;
   sendingBtn: string;
   submitCommentBtn: string;
   submittingBtn: string;
@@ -98,6 +102,10 @@ const EN: Strings = {
   newCommentPlaceholder: "Write a comment or question… (Enter to send, Shift+Enter for newline)",
   sendBtn: "Send",
   stopBtn: "Stop",
+  stopping: "Stopping…",
+  stopFailed: "Could not stop the reply",
+  replyAndMerge: "Reply & merge",
+  waitToMerge: "Will merge into the main session when the reply finishes",
   sendingBtn: "…",
   submitCommentBtn: "Comment",
   submittingBtn: "Sending…",
@@ -150,6 +158,10 @@ const ZH: Strings = {
   newCommentPlaceholder: "写下你的评论或追问（Enter 发送，Shift+Enter 换行）…",
   sendBtn: "发送",
   stopBtn: "停止",
+  stopping: "正在停止…",
+  stopFailed: "停止回复失败",
+  replyAndMerge: "回复并合并",
+  waitToMerge: "本轮回复完成后将合并到主会话",
   sendingBtn: "…",
   submitCommentBtn: "发送评论",
   submittingBtn: "发送中…",

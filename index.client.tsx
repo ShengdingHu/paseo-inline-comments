@@ -93,8 +93,8 @@ export default function contribute(client: PluginClientContext) {
       const res = await client.rpc(commentsCreate, { mainAgentId, anchor, comment });
       return res.comment;
     },
-    async replyComment(commentId: string, text: string) {
-      await client.rpc(commentsReply, { commentId, text });
+    async replyComment(commentId: string, text: string, mergeAfterReply = false) {
+      await client.rpc(commentsReply, { commentId, text, mergeAfterReply });
     },
     async mergeComment(commentId: string) {
       await client.rpc(commentsMerge, { commentId });
@@ -111,7 +111,8 @@ export default function contribute(client: PluginClientContext) {
       await client.rpc(commentsDelete, { commentId });
     },
     async cancelComment(commentId: string) {
-      await client.rpc(commentsCancel, { commentId });
+      const result = await client.rpc(commentsCancel, { commentId });
+      return result.running;
     },
     subscribeChanges(listener: (mainAgentId: string) => void) {
       changeListeners.add(listener);

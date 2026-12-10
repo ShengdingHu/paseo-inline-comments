@@ -171,13 +171,13 @@ export interface WebCommentBridge {
   loadComments(mainAgentId: string): Promise<CommentView[]>;
   getThread(commentId: string, mathColor?: string): Promise<CommentThreadPayload>;
   createComment(mainAgentId: string, anchor: CommentAnchor, comment: string): Promise<CommentView>;
-  replyComment(commentId: string, text: string): Promise<void>;
+  replyComment(commentId: string, text: string, mergeAfterReply?: boolean): Promise<void>;
   mergeComment(commentId: string): Promise<void>;
   forkComment(commentId: string): Promise<{ agentId: string; workspaceId: string; created: boolean }>;
   openAgent(agentId: string, workspaceId: string): Promise<boolean>;
   setResolved(commentId: string, resolved: boolean): Promise<CommentView>;
   deleteComment(commentId: string): Promise<void>;
-  cancelComment(commentId: string): Promise<void>;
+  cancelComment(commentId: string): Promise<boolean>;
   subscribeChanges(listener: (mainAgentId: string) => void): () => void;
   resolveFallbackAgentId(): string | null;
   isKnownAgentId(agentId: string): boolean;
@@ -795,6 +795,8 @@ export function installInlineCommentOverlay(
     loading: boolean;
     sending: boolean;
     startingMerge: boolean;
+    stopping: boolean;
+    threadEpoch: number;
     error: string | null;
     draftValue: string;
     lastRenderSig: string;
@@ -983,6 +985,7 @@ export function installInlineCommentOverlay(
       card.loading,
       card.sending,
       card.startingMerge,
+      card.stopping,
       card.thread?.merge,
       card.error,
       mathCount,
@@ -1038,6 +1041,7 @@ export function installInlineCommentOverlay(
   const loadCardThread = async (commentId: string, silent = false) => {
     const card = openCards.get(commentId);
     if (disposed || !card) return;
+    const epoch = card.threadEpoch;
     if (!silent) {
       card.loading = true;
       card.error = null;
@@ -1045,7 +1049,7 @@ export function installInlineCommentOverlay(
     }
     try {
       const payload = await bridge.getThread(commentId, resolveForegroundHex(card.el));
-      if (disposed || openCards.get(commentId) !== card) return;
+      if (disposed || openCards.get(commentId) !== card || card.threadEpoch !== epoch) return;
       const prevMsgCount = card.thread ? card.thread.messages.length : 0;
       const hadNewContent =
         payload.messages.length !== prevMsgCount ||
@@ -1066,7 +1070,7 @@ export function installInlineCommentOverlay(
         skipIfUnchanged: silent,
       });
 
-      if (payload.running || payload.merge.status === "merging") {
+      if (payload.running || payload.merge.status === "merging" || payload.merge.status === "waitingForReply") {
         if (card.pollTimer === null) {
           card.pollTimer = setInterval(() => {
             if (openCards.has(commentId)) void loadCardThread(commentId, true);
@@ -1076,7 +1080,7 @@ export function installInlineCommentOverlay(
         stopCardPolling(card);
       }
     } catch (err) {
-      if (disposed || openCards.get(commentId) !== card) return;
+      if (disposed || openCards.get(commentId) !== card || card.threadEpoch !== epoch) return;
       card.loading = false;
       card.error = err instanceof Error ? err.message : getStrings().loadingFailed;
       renderCard(card);
@@ -1281,6 +1285,8 @@ export function installInlineCommentOverlay(
         loading: false,
         sending: false,
         startingMerge: false,
+        stopping: false,
+        threadEpoch: 0,
         error: null,
         draftValue: "",
         lastRenderSig: "",
@@ -1422,7 +1428,7 @@ export function installInlineCommentOverlay(
       : [{ key: "init", role: "user" as const, text: activeComment.initialComment }];
     const isRunning = card.thread
       ? card.thread.running
-      : activeComment.runtimeStatus === "running";
+      : activeComment.runtimeStatus === "running" || activeComment.runtimeStatus === "initializing";
 
     const sig = cardRenderSignature(card, activeComment, msgs, isRunning);
     if (skipIfUnchanged && sig === card.lastRenderSig) {
@@ -1584,9 +1590,9 @@ export function installInlineCommentOverlay(
 
     const t = getStrings();
     const merge = card.thread?.merge;
-    const merging = card.startingMerge || merge?.status === "merging";
+    const merging = card.startingMerge || merge?.status === "merging" || merge?.status === "waitingForReply";
     const mergeBtn = makeIconBtn(merging ? "…" : "↩", merging ? t.merging : t.mergeTooltip, () => {
-      if (card.startingMerge || card.thread?.merge.status === "merging") return;
+      if (merging || card.startingMerge) return;
       card.startingMerge = true;
       renderCard(card);
       void bridge.mergeComment(card.commentId)
@@ -1682,7 +1688,7 @@ export function installInlineCommentOverlay(
     if (merge && merge.status !== "idle") {
       const status = document.createElement("div");
       status.setAttribute("role", "status");
-      status.textContent = merge.status === "merging" ? t.merging
+      status.textContent = merge.status === "waitingForReply" ? t.waitToMerge : merge.status === "merging" ? t.merging
         : merge.status === "sent" ? t.mergeSent : merge.error;
       Object.assign(status.style, {
         padding: "4px 12px", fontSize: "12px",
@@ -1862,19 +1868,22 @@ export function installInlineCommentOverlay(
     });
     footer.appendChild(textarea);
 
-    const doReply = async () => {
-      if (card.sending) return;
+    const doReply = async (mergeAfterReply = false) => {
+      if (card.sending || card.stopping || (mergeAfterReply && merging)) return;
       const text = textarea.value.trim();
       if (!text) return;
       card.sending = true;
+      card.threadEpoch++;
       textarea.value = "";
       card.draftValue = "";
       card.error = null;
       focusedCardId = card.commentId;
+      const previousThread = card.thread;
       if (card.thread) {
         card.thread = {
           ...card.thread,
           running: true,
+          merge: mergeAfterReply ? { status: "waitingForReply" } : card.thread.merge,
           messages: [
             ...card.thread.messages,
             { key: `opt:${Date.now()}`, role: "user", text },
@@ -1883,30 +1892,51 @@ export function installInlineCommentOverlay(
       }
       renderCard(card, { scrollMode: "bottom" });
       try {
-        await bridge.replyComment(activeComment.id, text);
+        await bridge.replyComment(activeComment.id, text, mergeAfterReply);
         card.sending = false;
         void loadCardThread(activeComment.id, true);
-        if (card.pollTimer === null) {
+        if (openCards.get(card.commentId) === card && card.pollTimer === null) {
           card.pollTimer = setInterval(() => {
             if (openCards.has(activeComment.id)) void loadCardThread(activeComment.id, true);
           }, 1200);
         }
       } catch (err) {
         card.sending = false;
+        card.thread = previousThread;
         const curInput = card.el.querySelector("textarea") as unknown as DomTextArea | null;
-        if (curInput) curInput.value = text;
-        card.draftValue = text;
+        if (curInput && !curInput.value) curInput.value = text;
+        card.draftValue = curInput?.value || text;
         card.error = err instanceof Error ? err.message : t.sendFailed;
         renderCard(card);
       }
     };
 
-    const actionBtn = document.createElement("div");
-    actionBtn.setAttribute("role", "button");
-    actionBtn.textContent = isRunning ? t.stopBtn : card.sending ? t.sendingBtn : t.sendBtn;
+    const stopReply = async () => {
+      if (card.stopping) return;
+      card.stopping = true;
+      card.error = null;
+      renderCard(card);
+      try {
+        const running = await bridge.cancelComment(activeComment.id);
+        card.threadEpoch++;
+        if (card.thread) card.thread = { ...card.thread, running };
+        void loadCardThread(activeComment.id, true);
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : t.stopFailed);
+      } finally {
+        card.stopping = false;
+        if (openCards.get(card.commentId) === card) renderCard(card);
+      }
+    };
+
+    const actionBtn = document.createElement("button");
+    actionBtn.setAttribute("type", "button");
+    if (card.stopping) actionBtn.setAttribute("disabled", "");
+    actionBtn.textContent = card.stopping ? t.stopping : isRunning ? t.stopBtn : card.sending ? t.sendingBtn : t.sendBtn;
     Object.assign(actionBtn.style, {
       padding: "6px 10px",
       borderRadius: "7px",
+      border: "0",
       background: isRunning ? "var(--colors-surface2, rgba(128,128,128,0.18))" : "#f59e0b",
       color: isRunning ? "var(--colors-foreground)" : "#111827",
       fontWeight: "600",
@@ -1917,9 +1947,7 @@ export function installInlineCommentOverlay(
     });
     actionBtn.addEventListener("click", () => {
       if (isRunning) {
-        void bridge.cancelComment(activeComment.id).then(() => {
-          void loadCardThread(activeComment.id, true);
-        });
+        void stopReply();
       } else {
         void doReply();
       }
@@ -1940,6 +1968,24 @@ export function installInlineCommentOverlay(
     });
 
     footer.appendChild(actionBtn);
+    const combined = document.createElement("button") as DomElement & { disabled: boolean };
+    combined.setAttribute("type", "button");
+    combined.setAttribute("title", t.waitToMerge);
+    combined.textContent = t.replyAndMerge;
+    Object.assign(combined.style, {
+      border: "1px solid var(--colors-border, rgba(128,128,128,0.3))", borderRadius: "7px",
+      padding: "5px 8px", fontSize: "12px", color: "var(--colors-foreground)",
+      background: "transparent", whiteSpace: "nowrap", flexShrink: "0",
+    });
+    const updateCombined = () => {
+      combined.disabled = !textarea.value.trim() || card.sending || card.stopping || merging;
+      combined.style.opacity = combined.disabled ? "0.5" : "1";
+      combined.style.cursor = combined.disabled ? "default" : "pointer";
+    };
+    updateCombined();
+    textarea.addEventListener("input", updateCombined);
+    combined.addEventListener("click", () => void doReply(true));
+    footer.appendChild(combined);
     card.el.appendChild(footer);
 
     layoutOpenCards();

@@ -7,9 +7,9 @@ import type {
   RenderedMath,
   MergeState,
 } from "../shared/contracts";
-import { getMergeState, startMerge } from "./merge";
+import { cancelWaitingMerge, getMergeState, startMerge } from "./merge";
 import { renderMathAssetsForTexts } from "./math";
-import { promoteBackingAgentInPlace } from "./daemon-bridge";
+import { promoteBackingAgentInPlace, stopBackingAgent } from "./daemon-bridge";
 import * as store from "./store";
 import type { CommentRecord } from "./store";
 
@@ -683,31 +683,53 @@ export async function mergeComment(paseo: PaseoApi, commentId: string): Promise<
   });
 }
 
+const sendingReplies = new Map<string, Promise<"send" | "interrupt">>();
+const stoppingReplies = new Map<string, Promise<boolean>>();
+
 export async function replyComment(
   paseo: PaseoApi,
   commentId: string,
   text: string,
+  mergeAfterReply = false,
 ): Promise<{ ok: boolean; backingAgentId: string; behavior: "send" | "interrupt" }> {
   await store.ensureLoaded();
   const record = store.getComment(commentId);
   if (!record) throw new Error("评论不存在");
 
-  const ref = paseo.agents.ref(record.backingAgentId);
-  const snap = await ref.refresh().catch(() => null);
-  if (!snap || snap.agent.archivedAt) {
-    throw new Error("该评论背后的对话已关闭，无法继续追问");
+  if (sendingReplies.has(commentId) || stoppingReplies.has(commentId)) {
+    throw new Error("正在发送或停止回复，请稍后再试");
+  }
+  const status = getMergeState(record).status;
+  if (mergeAfterReply && (status === "waitingForReply" || status === "merging")) {
+    throw new Error("这条评论正在合并");
   }
 
-  const busy = snap.agent.status === "running";
-  const behavior: "send" | "interrupt" = busy ? "interrupt" : "send";
-  await ref.send(text, busy ? { activeTurnBehavior: "interrupt" } : undefined);
+  cancelWaitingMerge(commentId);
+  const ref = paseo.agents.ref(record.backingAgentId);
+  const send = async (): Promise<"send" | "interrupt"> => {
+    const snap = await ref.refresh();
+    if (!snap || snap.agent.archivedAt) throw new Error("该评论背后的对话已关闭，无法继续追问");
+    const busy = snap.agent.status === "running";
+    await ref.send(text, busy ? { activeTurnBehavior: "interrupt" } : undefined);
+    return busy ? "interrupt" : "send";
+  };
+  const sent = send();
+  sendingReplies.set(commentId, sent);
+  if (mergeAfterReply) {
+    startMerge(paseo, record, () => {
+      emitChange({ mainAgentId: record.mainAgentId, commentId, reason: "updated", at: Date.now() });
+    }, { text, sent });
+  }
+  let behavior: "send" | "interrupt";
+  try {
+    behavior = await sent;
+  } finally {
+    sendingReplies.delete(commentId);
+  }
 
   const now = Date.now();
-  store.upsertComment({
-    ...(store.getComment(commentId) ?? record),
-    status: "open",
-    updatedAt: now,
-  });
+  const current = store.getComment(commentId);
+  if (current) store.upsertComment({ ...current, status: "open", updatedAt: now });
 
   emitChange({
     mainAgentId: record.mainAgentId,
@@ -770,22 +792,25 @@ export async function deleteComment(paseo: PaseoApi, commentId: string): Promise
   });
 }
 
-export async function cancelComment(paseo: PaseoApi, commentId: string): Promise<void> {
+export async function cancelComment(commentId: string): Promise<boolean> {
   await store.ensureLoaded();
   const record = store.getComment(commentId);
-  if (!record) return;
+  if (!record || record.forkedAgentId) throw new Error("评论已关闭或已转为 Fork 会话");
+  const pending = stoppingReplies.get(commentId);
+  if (pending) return pending;
 
+  cancelWaitingMerge(commentId);
+  const stop = async () => {
+    // A quick click can precede the send acknowledgement. Stop the newly accepted turn.
+    await sendingReplies.get(commentId)?.catch(() => undefined);
+    return stopBackingAgent(record.backingAgentId);
+  };
+  const stopped = stop();
+  stoppingReplies.set(commentId, stopped);
   try {
-    const ref = paseo.agents.ref(record.backingAgentId) as AgentHandle & {
-      cancel?: () => Promise<unknown>;
-      abort?: () => Promise<unknown>;
-    };
-    if (typeof ref.cancel === "function") {
-      await ref.cancel();
-    } else if (typeof ref.abort === "function") {
-      await ref.abort();
-    }
-  } catch {
-    // Ignore if provider doesn't support cancel.
+    return await stopped;
+  } finally {
+    stoppingReplies.delete(commentId);
+    emitChange({ mainAgentId: record.mainAgentId, commentId, reason: "updated", at: Date.now() });
   }
 }

@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import { ActivityIndicator, Pressable, Text, View } from "react-native";
 import type { PluginButtonContentProps } from "@getpaseo/plugin/client";
 import { Markdown, ScrollView, TextInput } from "@getpaseo/plugin/client/ui";
@@ -10,12 +10,12 @@ export interface MobileCommentBridge {
   loadComments(mainAgentId: string): Promise<CommentView[]>;
   getThread(commentId: string): Promise<CommentThreadPayload>;
   createComment(mainAgentId: string, anchor: CommentAnchor, comment: string): Promise<CommentView>;
-  replyComment(commentId: string, text: string): Promise<void>;
+  replyComment(commentId: string, text: string, mergeAfterReply?: boolean): Promise<void>;
   mergeComment(commentId: string): Promise<void>;
   forkComment(commentId: string): Promise<{ agentId: string; workspaceId: string; created: boolean }>;
   openAgent(agentId: string, workspaceId: string): Promise<boolean>;
   deleteComment(commentId: string): Promise<void>;
-  cancelComment(commentId: string): Promise<void>;
+  cancelComment(commentId: string): Promise<boolean>;
   subscribeChanges(listener: (mainAgentId: string) => void): () => void;
 }
 
@@ -45,6 +45,10 @@ export function createMobileCommentsSheet(bridge: MobileCommentBridge) {
     const [loadingThread, setLoadingThread] = useState(false);
     const [error, setError] = useState<string | null>(null);
 
+    const threadEpoch = useRef(0);
+    const sending = useRef(false);
+    const stopInFlight = useRef(false);
+    const [stopping, setStopping] = useState<string | null>(null);
     const [startingMerge, setStartingMerge] = useState<string | null>(null);
     const [replyDraft, setReplyDraft] = useState("");
     const [sendingReply, setSendingReply] = useState(false);
@@ -67,11 +71,13 @@ export function createMobileCommentsSheet(bridge: MobileCommentBridge) {
 
     const refreshThread = useCallback(
       async (commentId: string, silent = false) => {
+        const epoch = threadEpoch.current;
         if (!silent) setLoadingThread(true);
         try {
           const payload = await bridge.getThread(commentId);
+          if (threadEpoch.current !== epoch) return;
           setThread(payload);
-          setError(null);
+          if (!silent) setError(null);
         } catch (err) {
           setError(err instanceof Error ? err.message : t.loadingFailed);
         } finally {
@@ -100,7 +106,7 @@ export function createMobileCommentsSheet(bridge: MobileCommentBridge) {
       const timer = setInterval(() => {
         void refreshThread(cid, true);
       }, 1500);
-      return () => clearInterval(timer);
+      return () => { clearInterval(timer); threadEpoch.current++; };
     }, [mode, refreshThread]);
 
     const handleCreate = async () => {
@@ -129,21 +135,47 @@ export function createMobileCommentsSheet(bridge: MobileCommentBridge) {
       }
     };
 
-    const handleReply = async () => {
+    const handleReply = async (mergeAfterReply = false) => {
       if (mode.kind !== "thread") return;
       const text = replyDraft.trim();
-      if (!text || sendingReply) return;
+      if (!text || sending.current || stopInFlight.current) return;
+      sending.current = true;
+      threadEpoch.current++;
+      const previous = thread;
+      setThread((prev) => prev?.comment.id === mode.commentId ? {
+        ...prev, running: true, merge: mergeAfterReply ? { status: "waitingForReply" } : prev.merge,
+      } : prev);
       setSendingReply(true);
       setReplyDraft("");
       setError(null);
       try {
-        await bridge.replyComment(mode.commentId, text);
+        await bridge.replyComment(mode.commentId, text, mergeAfterReply);
         await refreshThread(mode.commentId, true);
       } catch (err) {
-        setReplyDraft(text);
+        setThread((prev) => prev?.comment.id === mode.commentId ? previous : prev);
+        setReplyDraft((draft) => draft || text);
         setError(err instanceof Error ? err.message : t.sendFailed);
       } finally {
+        sending.current = false;
         setSendingReply(false);
+      }
+    };
+
+    const handleStop = async (commentId: string) => {
+      if (stopInFlight.current) return;
+      stopInFlight.current = true;
+      setStopping(commentId);
+      setError(null);
+      try {
+        const running = await bridge.cancelComment(commentId);
+        threadEpoch.current++;
+        setThread((prev) => prev?.comment.id === commentId ? { ...prev, running } : prev);
+        void refreshThread(commentId, true);
+      } catch (err) {
+        setError(err instanceof Error ? err.message : t.stopFailed);
+      } finally {
+        stopInFlight.current = false;
+        setStopping(null);
       }
     };
 
@@ -258,7 +290,8 @@ export function createMobileCommentsSheet(bridge: MobileCommentBridge) {
       const activeThread = thread?.comment.id === mode.commentId ? thread : null;
       const activeComment = activeThread?.comment ?? comments.find((c) => c.id === mode.commentId);
       const merge = activeThread?.merge;
-      const merging = startingMerge === mode.commentId || merge?.status === "merging";
+      const merging = startingMerge === mode.commentId || merge?.status === "merging" || merge?.status === "waitingForReply";
+      const isStopping = stopping === mode.commentId;
       const isForked = Boolean(activeComment?.forkedAgentId);
       const isRunning = Boolean(activeThread?.running && !isForked);
 
@@ -316,6 +349,9 @@ export function createMobileCommentsSheet(bridge: MobileCommentBridge) {
             </View>
           ) : null}
 
+          {merge?.status === "waitingForReply" ? (
+            <Text style={{ color: muted, fontSize: 12 }}>{t.waitToMerge}</Text>
+          ) : null}
           {merge?.status === "sent" || merge?.status === "failed" ? (
             <Text style={{ color: merge.status === "failed" ? red : muted, fontSize: 12 }}>
               {merge.status === "failed" ? merge.error : t.mergeSent}
@@ -411,11 +447,10 @@ export function createMobileCommentsSheet(bridge: MobileCommentBridge) {
                   }}
                 />
                 <Pressable
+                  disabled={isStopping}
                   onPress={() => {
                     if (isRunning) {
-                      void bridge.cancelComment(mode.commentId).then(() =>
-                        refreshThread(mode.commentId, true),
-                      );
+                      void handleStop(mode.commentId);
                     } else {
                       void handleReply();
                     }
@@ -428,7 +463,17 @@ export function createMobileCommentsSheet(bridge: MobileCommentBridge) {
                   }}
                 >
                   <Text style={{ color: isRunning ? fg : "#111827", fontWeight: "700", fontSize: 13 }}>
-                    {isRunning ? t.stopBtn : sendingReply ? t.sendingBtn : t.sendBtn}
+                    {isStopping ? t.stopping : isRunning ? t.stopBtn : sendingReply ? t.sendingBtn : t.sendBtn}
+                  </Text>
+                </Pressable>
+                <Pressable
+                  accessibilityHint={t.waitToMerge}
+                  disabled={!replyDraft.trim() || sendingReply || isStopping || merging}
+                  onPress={() => void handleReply(true)}
+                  style={{ paddingHorizontal: 8, paddingVertical: 9 }}
+                >
+                  <Text style={{ color: !replyDraft.trim() || sendingReply || isStopping || merging ? muted : blue, fontSize: 13, fontWeight: "600" }}>
+                    {t.replyAndMerge}
                   </Text>
                 </Pressable>
               </View>

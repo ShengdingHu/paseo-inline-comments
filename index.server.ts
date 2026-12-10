@@ -39,8 +39,8 @@ export default function contribute(server: PluginServerContext) {
     comment: await createComment(paseo, input),
   }));
 
-  server.handle(commentsReply, async ({ commentId, text }, { paseo }) =>
-    replyComment(paseo, commentId, text),
+  server.handle(commentsReply, async ({ commentId, text, mergeAfterReply }, { paseo }) =>
+    replyComment(paseo, commentId, text, mergeAfterReply),
   );
 
   server.handle(commentsMerge, async ({ commentId }, { paseo }) => {
@@ -61,10 +61,10 @@ export default function contribute(server: PluginServerContext) {
     return { ok: true };
   });
 
-  server.handle(commentsCancel, async ({ commentId }, { paseo }) => {
-    await cancelComment(paseo, commentId);
-    return { ok: true };
-  });
+  server.handle(commentsCancel, async ({ commentId }) => ({
+    ok: true,
+    running: await cancelComment(commentId),
+  }));
 
   // Synchronous handler on purpose: returning a resolved Promise would end the subscription.
   server.handle(commentsEvents, (input, { push, signal }) => {

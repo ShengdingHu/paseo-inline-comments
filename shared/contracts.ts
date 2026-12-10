@@ -77,6 +77,7 @@ export const commentsList = defineRpc({
 
 export const mergeStateSchema = z.discriminatedUnion("status", [
   z.object({ status: z.literal("idle") }),
+  z.object({ status: z.literal("waitingForReply") }),
   z.object({ status: z.literal("merging") }),
   z.object({ status: z.literal("sent") }),
   z.object({ status: z.literal("failed"), error: z.string() }),
@@ -121,6 +122,7 @@ export const commentsReply = defineRpc({
   input: z.object({
     commentId: z.string().min(1),
     text: z.string().trim().min(1).max(8000),
+    mergeAfterReply: z.boolean().optional(),
   }),
   output: z.object({
     ok: z.boolean(),
@@ -169,6 +171,7 @@ export const commentsCancel = defineRpc({
   }),
   output: z.object({
     ok: z.boolean(),
+    running: z.boolean(),
   }),
 });
 

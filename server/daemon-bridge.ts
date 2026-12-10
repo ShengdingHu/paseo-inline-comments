@@ -169,6 +169,19 @@ export async function sendDaemonRequest<T = unknown>(
   });
 }
 
+export function stopBackingAgent(agentId: string): Promise<boolean> {
+  return sendDaemonRequest(
+    { type: "cancel_agent_request", agentId },
+    (inner) => {
+      if (inner.type !== "cancel_agent_response") return null;
+      const payload = inner.payload as { agentId: string; error?: string; agent?: { status: string } };
+      if (payload.error) return { ok: false, error: payload.error };
+      if (payload.agentId !== agentId) return { ok: false, error: "停止请求返回了其他会话" };
+      return { ok: true, value: payload.agent?.status === "running" || payload.agent?.status === "initializing" };
+    },
+  );
+}
+
 export async function invokeSiblingPluginRpc(
   pluginId: string,
   method: string,

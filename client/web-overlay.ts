@@ -97,6 +97,7 @@ interface DomSelection {
 interface DomEvent {
   readonly target: unknown;
   readonly button?: number;
+  readonly buttons?: number;
   readonly clientX?: number;
   readonly clientY?: number;
   readonly key?: string;
@@ -835,7 +836,17 @@ export function installInlineCommentOverlay(
     startWidth: number;
     prevUserSelect: string;
     prevCursor: string;
+    handle: DomElement;
   } | null = null;
+
+  const endActiveResize = () => {
+    if (!activeResize) return;
+    document.body.style.userSelect = activeResize.prevUserSelect;
+    document.body.style.cursor = activeResize.prevCursor;
+    activeResize.handle.style.background = "transparent";
+    saveCardWidth(preferredCardWidth);
+    activeResize = null;
+  };
 
   const rememberOpenCard = (mainAgentId: string, commentId: string) => {
     const prev = rememberedOpenCardsByAgent.get(mainAgentId) ?? [];
@@ -1454,6 +1465,7 @@ export function installInlineCommentOverlay(
           startWidth: rect.width || preferredCardWidth,
           prevUserSelect: document.body.style.userSelect || "",
           prevCursor: document.body.style.cursor || "",
+          handle,
         };
         document.body.style.userSelect = "none";
         document.body.style.cursor = "ew-resize";
@@ -2566,10 +2578,7 @@ export function installInlineCommentOverlay(
 
   const onMouseUp = (event: DomEvent) => {
     if (activeResize) {
-      document.body.style.userSelect = activeResize.prevUserSelect;
-      document.body.style.cursor = activeResize.prevCursor;
-      saveCardWidth(preferredCardWidth);
-      activeResize = null;
+      endActiveResize();
       return;
     }
     if (event.button !== undefined && event.button !== 0) return;
@@ -2577,8 +2586,17 @@ export function installInlineCommentOverlay(
     checkSelection();
   };
 
+  const onWindowBlur = () => {
+    endActiveResize();
+  };
+
   const onMouseMove = (event: DomEvent) => {
     if (activeResize) {
+      // If mouse button was released outside the window or swallowed, stop resizing immediately.
+      if (event.buttons !== undefined && (event.buttons & 1) === 0) {
+        endActiveResize();
+        return;
+      }
       const x = event.clientX;
       if (x === undefined) return;
       const dx = x - activeResize.startX;
@@ -2686,7 +2704,7 @@ export function installInlineCommentOverlay(
   };
 
   document.addEventListener("mousedown", onMouseDown, true);
-  document.addEventListener("mouseup", onMouseUp);
+  document.addEventListener("mouseup", onMouseUp, true);
   document.addEventListener("touchend", onTouchEnd);
   document.addEventListener("mousemove", onMouseMove);
   document.addEventListener("click", onClick);
@@ -2695,6 +2713,7 @@ export function installInlineCommentOverlay(
   document.addEventListener("selectionchange", onSelectionChange);
   document.addEventListener("scroll", onScrollOrResize, true);
   window.addEventListener("resize", onScrollOrResize);
+  window.addEventListener("blur", onWindowBlur);
   window.addEventListener("popstate", onRouteChange);
   window.addEventListener("hashchange", onRouteChange);
 
@@ -2722,11 +2741,7 @@ export function installInlineCommentOverlay(
 
   const dispose = () => {
     disposed = true;
-    if (activeResize) {
-      document.body.style.userSelect = activeResize.prevUserSelect;
-      document.body.style.cursor = activeResize.prevCursor;
-      activeResize = null;
-    }
+    endActiveResize();
     clearInterval(pollTimer);
     if (flashTimer !== null) clearTimeout(flashTimer);
     if (selectionChangeTimer !== null) clearTimeout(selectionChangeTimer);
@@ -2735,7 +2750,7 @@ export function installInlineCommentOverlay(
     unsubscribeChanges();
     observer.disconnect();
     document.removeEventListener("mousedown", onMouseDown, true);
-    document.removeEventListener("mouseup", onMouseUp);
+    document.removeEventListener("mouseup", onMouseUp, true);
     document.removeEventListener("touchend", onTouchEnd);
     document.removeEventListener("mousemove", onMouseMove);
     document.removeEventListener("click", onClick);
@@ -2744,6 +2759,7 @@ export function installInlineCommentOverlay(
     document.removeEventListener("selectionchange", onSelectionChange);
     document.removeEventListener("scroll", onScrollOrResize, true);
     window.removeEventListener("resize", onScrollOrResize);
+    window.removeEventListener("blur", onWindowBlur);
     window.removeEventListener("popstate", onRouteChange);
     window.removeEventListener("hashchange", onRouteChange);
     hideSelectionBar();
